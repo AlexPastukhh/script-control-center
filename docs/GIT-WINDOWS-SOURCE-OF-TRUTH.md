@@ -56,7 +56,7 @@ After reviewing a PASS, explicitly apply the paired fast-forward:
 .\tools\Update-Windows-ControlCenter.ps1 -Apply
 ```
 
-`-Apply` checks both clean, synchronized `main` clones and approved origins; pulls `tunnel` first and Script Center second; verifies the nine-file manifest and hashes; parses PowerShell; compiles the WinForms sources; runs read-only Repo1/Repo2 Previews from the Windows Tunnel clone; then backs up/repairs the existing shortcut. It does not import registrations, start/stop a worker, restart Tunnel Client, or stop/recreate Docker.
+`-Apply` checks both clean, synchronized `main` clones and approved origins; pulls `tunnel` first and Script Center second; verifies the nine-file manifest and hashes; verifies that the retired Qwen SSE launcher remains the exact `FORTIS_QWEN_LEGACY_SSE_RETIRED` tombstone and that `TEXT-IMPORT-QWEN-MCP.txt` has no active import rows; parses PowerShell; compiles the WinForms sources; runs read-only Repo1/Repo2 Previews from the Windows Tunnel clone; then backs up/repairs the existing shortcut. It does not import registrations, re-register or start the retired SSE launcher, start/stop a worker, restart Tunnel Client, touch Qwen STDIO state/lifecycle, or stop/recreate Docker. Existing owner-local Qwen catalog/profile references and backups are cleaned separately in Script Center UI.
 
 ## GO3 release verifier stored in the Docker workspace
 

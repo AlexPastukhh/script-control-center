@@ -1,3 +1,3 @@
-﻿# Import via Script Catalog > «Импорт из текста» > «Проверить» > «Импортировать».
-# Does not start the proxy; choose window mode to see the process console.
-Qwen — Fortis MCP | @app\Start-Qwen-Fortis-MCP.ps1 | window
+﻿# RETIRED: the Qwen SSE Script Catalog import entry is disabled.
+# Start-Qwen-Fortis-MCP.ps1 is a fail-closed tombstone (FORTIS_QWEN_LEGACY_SSE_RETIRED).
+# Production Qwen MCP is the STDIO route owned by qwen-fortis/stdio; see docs/QWEN-MCP-LAUNCHER.md.

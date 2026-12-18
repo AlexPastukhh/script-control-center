@@ -41,11 +41,16 @@ Windows service, credential provisioning или Gateway Apply.
 **Готово:** exact registered item и допустимый runtime/Preview подтверждены,
 отсутствие выполнения не подменено успешной регистрацией.
 
-**Qwen MCP:** отдельный запускатель [`Start-Qwen-Fortis-MCP.ps1`](../../Start-Qwen-Fortis-MCP.ps1)
-через Windows `py -m uv tool run mcp-proxy`, без Docker/Repo1/Repo2 lifecycle
-изменений. Опциональная регистрация через [`TEXT-IMPORT-QWEN-MCP.txt`](../../TEXT-IMPORT-QWEN-MCP.txt),
-режим `window`; [порядок и границы](../QWEN-MCP-LAUNCHER.md).
-Существующий прокси на 18765 не запускать повторно.
+**Qwen MCP (SSE retired):** former optional
+[`Start-Qwen-Fortis-MCP.ps1`](../../Start-Qwen-Fortis-MCP.ps1) is a fail-closed
+tombstone (`FORTIS_QWEN_LEGACY_SSE_RETIRED`), and
+[`TEXT-IMPORT-QWEN-MCP.txt`](../../TEXT-IMPORT-QWEN-MCP.txt) has no active
+import record. Existing Script Catalog entries, profile references and backups
+are cleaned by the owner in UI; paired updates verify the tombstone and never
+re-register or start the old SSE launcher. Production Qwen MCP is the STDIO
+route owned by `qwen-fortis/stdio`: обычный запуск Qwen без CDP, ручные
+разрешения, без автоодобрения/UI-модификаций; SCC не изменяет STDIO
+lifecycle/state. See [Qwen retirement](../QWEN-MCP-LAUNCHER.md).
 
 **Профили:** из «Профили» выбрать набор зарегистрированных ID и сохранить
 `profiles.xml`. При групповом запуске/остановке выполняется только явно
