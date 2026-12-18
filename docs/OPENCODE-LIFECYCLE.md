@@ -1,0 +1,105 @@
+# OpenCode Lifecycle — Script Control Center
+
+## Scope
+
+`OpenCode-Status`, `OpenCode-Start`, `OpenCode-Stop`, `OpenCode-Recover` manage **only** the OpenCode Server inside `fortis-repo-test` (loopback `127.0.0.1:4096`) and the Windows HTTPS proxy (`fortis-opencode-proxy.exe`, loopback `127.0.0.1:14096`).
+
+- Does not manage Repo1/Repo2/Qwen/OpenCode connections as a group, does not start/stop/recreate Docker/containers, does not change OpenCode config/DB/state, Gateway, Grant Rotation, A6, or produce plaintext relay.
+- Does not create a separate orchestrator, profile manager, Start All/Stop All, or sequential component runner. Existing Script Catalog **Профили** are the only grouping mechanism: the owner may include `OpenCode-Start` (and `OpenCode-Status` if desired) in an existing start profile together with Repo1/Repo2/Qwen entries. Stopping OpenCode is always the separate `OpenCode-Stop` operation, not generic Script Center/Profile Stop of `OpenCode-Start`.
+- `OpenCode-Start`/`Recover` keep their visible window open only while supervising the HTTPS proxy process; Stop must be performed by `OpenCode-Stop`.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `OpenCode-Status.ps1` | hidden read-only entry (`Status`), never prompts/prints secrets |
+| `OpenCode-Start.ps1` | window entry (`Start`), manual only, no autostart |
+| `OpenCode-Stop.ps1` | window entry (`Stop`), separate graceful shutdown operation |
+| `OpenCode-Recover.ps1` | window entry (`Recover`), diagnoses/repairs known states only |
+| `OpenCode-Lifecycle.ps1` | PS5.1 core; Guard/Docker probes, instance metadata, actions, state matrix |
+| `opencode-proxy/` | Go proxy source + per-instance stop protocol + fixed container Node helpers |
+| `opencode-proxy/helpers/*.js` | fixed shell-free helpers: inspect `/proc`, authenticated HTTP probe, start Server, exact PID SIGTERM |
+| `TEXT-IMPORT-OPENCODE-LIFECYCLE.txt` | manual catalog import: Status hidden; Start/Stop/Recover window |
+| `opencode-lifecycle-tests.ps1` | isolated synthetic PS5.1/pwsh suite (no live Docker/Server/Proxy) |
+| `test_opencode_lifecycle.py` | static contract/pin/no-secret/no-orchestrator tests |
+
+## Lifecycle mutex and concurrent operations
+
+A local mutex `Local\FortisOpenCode.Lifecycle` serializes only state transitions (`Start` transition, `Stop`, `Recover`, stale cleanup). `Start`/`Recover` release it **before** `WaitForExit` of the foreground proxy supervisor. `Status` does not acquire the mutex and works while another transition holds it. Concurrent transitions fail closed with `OPENCODE_LIFECYCLE_BUSY`; no second component is launched.
+
+## Per-instance proxy stop protocol
+
+- Launcher generates random 64-hex `instanceId`, derives private path `%LOCALAPPDATA%\Fortis\OpenCodeProxyPilot\lifecycle\proxy-<instanceId>.stop`, and writes protected metadata `lifecycle\proxy-instance.json` with `instanceId`, `protocolVersion`, proxy PID/start time, executable path/SHA-256, stop path, supervisor PID/start, container ID.
+- `OpenCode-Stop`/`Recover` verify exact executable path, owner SID, session, PID, process start time and executable hash before writing a stop request JSON containing `schemaVersion`, exact `instanceId`, exact `pid`, `action=stop`. No network admin API is added.
+- Go proxy validates startup stop path is absent, rejects symlink/non-regular/oversized/malformed files, and stops gracefully only when request JSON matches its own instance ID, its own PID, schema 1 and action `stop`. Stale/wrong/replayed files are ignored. Valid request is removed before existing graceful `Proxy.Shutdown`.
+- PID reuse or metadata mismatch is a conflict; no stop signal is written. Valid stale metadata with no matching process/listener may be cleaned only inside the private `lifecycle` directory by Start/Recover; unrelated state/config/DPAPI/TLS are untouched.
+
+## Legacy proxy one-time transition
+
+Existing legacy `Start-FortisOpenCodeProxy.ps1` proxy has no metadata/new stop protocol. Lifecycle detects exact proxy process/listener without valid instance metadata as `LEGACY_PROXY_DETECTED`, never sends stop request, never authenticates to it, and never kills or modifies it.
+
+Owner procedure (once):
+1. `OpenCode-Status` shows `OPENCODE_LEGACY_PROXY_DETECTED=1` / next action.
+2. In the already-running legacy proxy console window press **Ctrl+C** (its existing supported graceful shutdown); wait for `PROXY_STOPPED` and listener `127.0.0.1:14096` to disappear.
+3. Run `OpenCode-Recover` while the OpenCode Server remains healthy: it verifies Server via authenticated direct probe and starts the new managed proxy without stopping Server, preserving existing TLS files and DPAPI Windows password. If Server is also absent, run `OpenCode-Start`.
+No automatic kill/runtime change occurs in step 1–2.
+
+## Password and state preservation
+
+- **OpenCode Server password:** interactive owner input only (`Read-Host -AsSecureString`), never persisted to disk, never placed in command line/logs, passed only over stdin to fixed container helpers or Go config stdin. No DPAPI/plaintext OpenCode password store is added.
+- **Windows Basic password:** existing CurrentUser DPAPI file `%LOCALAPPDATA%\Fortis\OpenCodeProxyPilot\windows-auth.dpapi` (entropy `FortisOpenCodeProxyPilot.v1`) is validated and reused across normal Start/Recover; a new secret is generated/sealed only when file is absent. Invalid/ACL/reparse failure is fail-closed; file is never overwritten/deleted automatically.
+- TLS CA/server/key, OpenCode config/DB/XDG state, and other user files are preserved. No automatic CA trust store import/removal.
+- `Status` never starts an OpenCode Server or CLI (`opencode api`/`service`); only fixed verified HTTP endpoints is used.
+
+## Endpoint and active-work verification
+
+`Status`/`Stop`/`Start` use fixed HTTPS loopback proxy endpoints (`https://127.0.0.1:14096`) after verifying exact proxy process/listener/TLS CA and CurrentUser trust:
+
+- unauthenticated `/api/info` must return proxy `401` Basic challenge with expected realm; secret is never sent to an unverified listener;
+- authenticated `/api/info` must return HTTP 200 JSON object with valid semver `version` and exact `pid` matching the verified container Server process;
+- HTML `200`/SPA fallback, invalid JSON, wrong PID/version, upstream 401 vs proxy 401 and 502 are distinct failures, never PASS;
+- active summaries use `/api/session/active` (`data` map), `/api/shell` (`data` array of running commands), `/api/permission/request` and `/api/form` (`data` arrays); each shape is strictly validated.
+
+`Stop`:
+1. Prompts for OpenCode password once when Server is present and checks authenticated direct container probe (`/api/info`, `/api/session/active`, `/api/shell`, `/api/permission/request`, `/api/form`) plus exact Server descendants. Active/unknown/API-unavailable refuses before any mutation.
+2. Gracefully signals exact verified proxy instance via per-instance stop request and waits (no force kill on timeout).
+3. **After proxy listener is closed**, refreshes exact Server PID/start ticks and repeats authenticated direct probe. If API is unavailable, auth fails, shape is invalid, or active work is present, Server is left running and operation reports fail-closed partial state. Only after proven idle sends SIGTERM to exact Server PID/start ticks via fixed helper and waits for process/listener completion (no SIGKILL).
+
+Known limits: `/api/session/active` reports only agent runs inside the current Server process; detached/reparented processes, PTY/persistent-terminal, experimental automation/video jobs and queued UI state may not be fully covered. Exact Server children are checked, unexpected OpenCode processes/listeners are conflicts, but fully detached processes cannot be proven absent; owner must not start new OpenCode tasks while Stop runs (small post-recheck→SIGTERM race remains, minimized by direct recheck after proxy closure).
+
+## Recover behavior
+
+- Healthy Server + absent Proxy: verifies Server via authenticated direct probe, starts missing Proxy only, keeps Server/PIDs/active work untouched.
+- Absent Server + exact managed Proxy: gracefully stops exact Proxy, starts Server, waits authenticated ready, starts new Proxy; preserves config/DPAPI/TLS.
+- Stale container pin or unhealthy exact Proxy with healthy Server: verifies Server, gracefully stops old managed Proxy, starts new pinned Proxy; Server untouched.
+- Supervisor absent with healthy Proxy: reports `PARTIAL_RUNNING_SUPERVISOR_ABSENT` diagnostics without forced stop; Stop still works.
+- Duplicate/unknown listeners/processes, legacy/unmanaged proxy, PID-reuse metadata mismatch, invalid metadata, active/unknown server state: fail closed diagnostics only; no forced termination.
+- Container stopped (Guard `-AllowStopped` policy verified): Stop/Recover may stop exact managed Proxy to known stopped state; lifecycle never starts container.
+- Valid stale lifecycle metadata without process/listener may be removed only inside private lifecycle dir after ACL/reparse/schema verification; config/DPAPI/TLS/secrets/DB remain.
+
+## Registration and profiles
+
+Import `TEXT-IMPORT-OPENCODE-LIFECYCLE.txt` manually in Script Catalog (`Импорт из текста` → `Проверить` → `Импортировать`). It registers exactly four entries and does not run anything:
+
+- `OpenCode-Status` — hidden
+- `OpenCode-Start` — window
+- `OpenCode-Stop` — window
+- `OpenCode-Recover` — window
+
+For Start/Recover, owner must add the explicitly pinned trusted Go path and SHA-256 via the catalog entry `Изменить` arguments, e.g. `-GoExecutable "C:\path\to\go.exe" -GoExecutableSha256 "<64-hex>"` (the existing proxy pilot already requires this pin; no path is hardcoded or committed). Status/Stop need no Go arguments.
+
+Existing Script Catalog **Профили** can group `OpenCode-Start` with other start entries selected by owner (Repo1/Repo2/Qwen etc.). Do not rely on profile/generic Stop for OpenCode: use `OpenCode-Stop` separately, then profile Stop for other entries if desired. This repository adds no orchestrator/profile manager/Start All/Stop All.
+
+## Verification (source/synthetic; Windows live acceptance is separate)
+
+- Go proxy unit tests (includes instance-bound stop protocol, wrong/stale signals, graceful shutdown, TLS/auth/no-secret checks):
+  `cd opencode-proxy && go test -count=1 ./...`
+- PS5.1 synthetic lifecycle suite (no Docker/container/Server/Proxy touched):
+  `powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\opencode-lifecycle-tests.ps1`
+  or `pwsh -NoLogo -NoProfile -File ./opencode-lifecycle-tests.ps1`
+- Static contract tests:
+  `python3 -B test_opencode_lifecycle.py`
+- PS5.1 parser check (Windows PowerShell 5.1):
+  `[System.Management.Automation.Language.Parser]::ParseFile(...)` for core and four wrappers; no PS7-only syntax.
+
+Synthetic coverage includes clean Start/Status/Stop, repeated Start/Stop, concurrent busy and mutex release before WaitForExit, supervisor interruption, legacy detection/manual transition, per-instance stop-bound request and stale metadata/PID reuse, missing Proxy recovery with healthy Server, active recheck before/after Proxy close, API auth/HTML/JSON/PID/shape failures, orphan relay/duplicate/conflict refusal, proxy/server timeouts without SIGKILL, container-stopped policy-verified handling, secret canaries and data/DPAPI/TLS preservation, no container/Docker/Gateway/Repo1/Repo2/Qwen mutations. Windows live acceptance, TLS trust store, DPAPI/ACL and Script Center registration remain owner-controlled separate steps.

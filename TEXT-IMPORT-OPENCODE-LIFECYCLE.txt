@@ -1,0 +1,7 @@
+# Import manually via Script Catalog > «Импорт из текста» > «Проверить» > «Импортировать».
+# Does not start or register anything by itself. Do not use generic Stop/Profile Stop for OpenCode-Start.
+# After import, open Start and Recover -> «Изменить» and add owner-approved -GoExecutable / -GoExecutableSha256 arguments if needed.
+OpenCode-Status | @app\OpenCode-Status.ps1 | hidden
+OpenCode-Start | @app\OpenCode-Start.ps1 | window
+OpenCode-Stop | @app\OpenCode-Stop.ps1 | window
+OpenCode-Recover | @app\OpenCode-Recover.ps1 | window

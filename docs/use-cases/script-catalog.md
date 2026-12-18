@@ -47,6 +47,17 @@ Windows service, credential provisioning или Gateway Apply.
 режим `window`; [порядок и границы](../QWEN-MCP-LAUNCHER.md).
 Существующий прокси на 18765 не запускать повторно.
 
+**OpenCode Lifecycle:** отдельные manual-записи `OpenCode-Status` (hidden),
+`OpenCode-Start`, `OpenCode-Stop`, `OpenCode-Recover` (window) из
+[`TEXT-IMPORT-OPENCODE-LIFECYCLE.txt`](../../TEXT-IMPORT-OPENCODE-LIFECYCLE.txt).
+Управляют только OpenCode Server в `fortis-repo-test` и HTTPS proxy
+`127.0.0.1:14096`; не создают оркестратор/профили и не меняют Docker/Repo.
+Группировка подключений — только существующие **Профили** Script Catalog;
+штатная остановка OpenCode — отдельная операция `OpenCode-Stop`, не generic
+Stop. Границы, legacy-переход и проверки:
+[`OPENCODE-LIFECYCLE.md`](../OPENCODE-LIFECYCLE.md). Live-установка и
+регистрация остаются отдельным owner-controlled действием.
+
 **Профили:** из «Профили» выбрать набор зарегистрированных ID и сохранить
 `profiles.xml`. При групповом запуске/остановке выполняется только явно
 подтверждённое действие для каждого выбранного ID, без создания регистраций
