@@ -53,7 +53,7 @@ $script:OCSourceHashes = @{
     'listener.go'            = 'a96ea02d58f04b77a5ada91688346efa08f97d024d955fca6849e0e91b5e27f9'
     'proxy.go'               = '1ae8ce3c8609f4f39517e7abfe40de0c57be572a7ee91fa4618f1d25a888909c'
     'lifecycle.go'           = '02bbbcdbc7260c1f8db38deb007df70ed97dc66f1d01fd09b8029b6228352c95'
-    'helpers/inspect.js'     = 'c887c0675f3cfcea78e57928d8eab5a75fe2703876b354fd1f391306cbfd33a2'
+    'helpers/inspect.js'     = '25ad33f9067a4bbd9c1617c038891d88804f9d9af8e0f6af7cdc5f6ec050d005'
     'helpers/probe.js'       = '7afb67796bd81c29b04dc0f18063b27ff78d85639c535bf96320692c40100d5e'
     'helpers/start.js'       = '68f89c07ea0f8f95b28d7ce018fe5f2901253b1a2bc4401433481a357bb47a6f'
     'helpers/terminate.js'   = 'd9acfb04667c549e59451c3130e3a691d73745cf9ead2a00a6430c7f128f6557'
@@ -1974,6 +1974,13 @@ function Write-OCActionResult {
     foreach ($line in @($Result.Lines)) { Write-Output $line }
 }
 
+function Test-OCServerOrphanRelay {
+    param($Server)
+    if ($null -eq $Server) { return $false }
+    if (-not [bool]$Server.DiagnosticsVerified) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    return ($Server.Kind -eq 'Absent' -and @($Server.RelayProcesses).Count -gt 0)
+}
+
 function New-OCBaseFields {
     param($Guard, $Server, $Proxy)
     $fields = [ordered]@{
@@ -1996,17 +2003,19 @@ function New-OCBaseFields {
         PENDING_PERMISSIONS = 'UNKNOWN'
         PENDING_FORMS = 'UNKNOWN'
         SERVER_CHILDREN = '0'
-        RELAY_PROCESSES = '0'
+        RELAY_PROCESSES = 'UNKNOWN'
         LEGACY_PROXY = '0'
         STALE_STATE = '0'
     }
     if ($null -ne $Server) {
+        if ([bool]$Server.DiagnosticsVerified) {
+            $fields['RELAY_PROCESSES'] = [string]@($Server.RelayProcesses).Count
+        }
         if ($Server.Kind -eq 'Present' -and $null -ne $Server.Server) {
             $fields['SERVER_PROCESS'] = 'PRESENT'
             $fields['SERVER_PID'] = [string]$Server.Server.Pid
             $fields['SERVER_LISTENER'] = '127.0.0.1:4096'
             $fields['SERVER_CHILDREN'] = [string]@($Server.Descendants).Count
-            $fields['RELAY_PROCESSES'] = [string]@($Server.RelayProcesses).Count
         } elseif ($Server.Kind -eq 'Conflict') {
             $fields['SERVER_PROCESS'] = 'CONFLICT'
         }
@@ -2079,7 +2088,7 @@ function Invoke-OCLifecycleStatus {
         return New-OCActionResult -Action 'Status' -Status 'STOPPED_CONTAINER_STOPPED' -ExitCode 0 -Fields $fields
     }
     if ($server.Kind -eq 'Absent' -and $proxy.Kind -eq 'Stopped') {
-        if (@($server.RelayProcesses).Count -gt 0) {
+        if (Test-OCServerOrphanRelay -Server $server) {
             return New-OCActionResult -Action 'Status' -Status 'PARTIAL_ORPHAN_RELAY' -ExitCode 2 -Fields $fields
         }
         return New-OCActionResult -Action 'Status' -Status 'STOPPED_CLEAN' -ExitCode 0 -Fields $fields
@@ -2274,6 +2283,8 @@ function Invoke-OCStartTransition {
         if ($proxy.Kind -eq 'LegacyOrUnmanaged') { throw 'OPENCODE_LEGACY_PROXY_DETECTED' }
         if ($proxy.Kind -eq 'StaleMetadataInvalid') { throw 'OPENCODE_STALE_STATE_INVALID' }
         if ($server.Kind -eq 'Conflict' -or $proxy.Kind -eq 'Conflict') { throw 'OPENCODE_CONFLICT_UNKNOWN' }
+        if (-not [bool]$server.DiagnosticsVerified) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+        if (Test-OCServerOrphanRelay -Server $server) { throw 'OPENCODE_START_RELAY_PROCESSES_REMAIN' }
         if ($server.Kind -eq 'Present' -and $proxy.Kind -eq 'Managed' -and -not $proxy.ContainerPinStale) {
             $health = $null
             try {
@@ -2372,6 +2383,13 @@ function Invoke-OCRecoverTransition {
         if ($proxy.Kind -eq 'LegacyOrUnmanaged') { throw 'OPENCODE_LEGACY_PROXY_DETECTED' }
         if ($proxy.Kind -eq 'StaleMetadataInvalid') { throw 'OPENCODE_STALE_STATE_INVALID' }
         if ($server.Kind -eq 'Conflict' -or $proxy.Kind -eq 'Conflict') { throw 'OPENCODE_CONFLICT_UNKNOWN' }
+        if ($Guard.Running) {
+            if (-not [bool]$server.DiagnosticsVerified) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+            if (Test-OCServerOrphanRelay -Server $server) {
+                $fields = New-OCBaseFields -Guard $Guard -Server $server -Proxy $proxy
+                return New-OCActionResult -Action 'Recover' -Status 'PARTIAL_ORPHAN_RELAY' -ExitCode 2 -Fields $fields
+            }
+        }
         if ($proxy.Kind -eq 'StaleMetadata') {
             [void](Remove-OCStaleLifecycleMetadata -Paths $Paths -Snapshot $proxy)
             $proxy = Get-OCProxySnapshot -Paths $Paths -Guard $Guard

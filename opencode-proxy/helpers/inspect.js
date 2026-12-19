@@ -13,8 +13,49 @@ const EXPECTED_CWD = '/workspace/repo';
 const EXPECTED_UID = 1000;
 const RELAY_SHA256 = 'dbec845fd520d184ba621e139841c5a6f5520624d44a9153f578e14b47d48d0c';
 
-function readText(path) {
-  try { return fs.readFileSync(path, 'utf8'); } catch (_) { return null; }
+function errorCode(err) {
+  return err && typeof err.code === 'string' ? err.code : '';
+}
+function isProcessGone(err) {
+  const code = errorCode(err);
+  return code === 'ENOENT' || code === 'ESRCH';
+}
+function observationError(label, err) {
+  const error = new Error('OBSERVE_' + label + '_' + (errorCode(err) || 'UNKNOWN'));
+  error.observation = true;
+  return error;
+}
+function readText(path, label) {
+  try {
+    const text = fs.readFileSync(path, 'utf8');
+    if (typeof text !== 'string') throw observationError(label, { code: 'INVALID_CONTENT' });
+    return { gone: false, text };
+  } catch (err) {
+    if (err && err.observation) throw err;
+    if (isProcessGone(err)) return { gone: true, text: null };
+    throw observationError(label, err);
+  }
+}
+function readLink(path, label) {
+  try {
+    const target = fs.readlinkSync(path);
+    if (typeof target !== 'string') throw observationError(label, { code: 'INVALID_CONTENT' });
+    return { gone: false, target };
+  } catch (err) {
+    if (err && err.observation) throw err;
+    if (isProcessGone(err)) return { gone: true, target: null };
+    throw observationError(label, err);
+  }
+}
+function readNetTable(path) {
+  try {
+    const text = fs.readFileSync(path, 'utf8');
+    if (typeof text !== 'string') throw observationError('net', { code: 'INVALID_CONTENT' });
+    return text;
+  } catch (err) {
+    if (err && err.observation) throw err;
+    throw observationError('net', err);
+  }
 }
 function splitNull(text) {
   if (text === null) return [];
@@ -22,35 +63,42 @@ function splitNull(text) {
   if (parts.length && parts[parts.length - 1] === '') parts.pop();
   return parts;
 }
-function readStat(pid) {
-  const text = readText('/proc/' + pid + '/stat');
-  if (!text) return null;
+function parseStat(text) {
   const close = text.lastIndexOf(')');
   if (close < 0) return null;
-  const rest = text.slice(close + 2).split(' ');
-  if (rest.length < 20) return null;
-  return { state: rest[0], ppid: Number(rest[1]), startTicks: rest[19] };
+  const rest = text.slice(close + 2).trim().split(' ');
+  if (rest.length < 20 || !rest[0]) return null;
+  const ppid = Number(rest[1]);
+  if (!Number.isInteger(ppid) || ppid < 0 || !/^\d+$/.test(rest[19])) return null;
+  return { state: rest[0], ppid, startTicks: rest[19] };
 }
-function readUid(pid) {
-  const text = readText('/proc/' + pid + '/status');
-  if (!text) return null;
+function parseUid(text) {
   const m = text.match(/^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m);
-  return m ? { uid: Number(m[1]), euid: Number(m[2]) } : null;
+  if (!m) return null;
+  return { uid: Number(m[1]), euid: Number(m[2]) };
 }
 function readProc(pid) {
-  const stat = readStat(pid);
-  if (!stat) return null;
-  const uidInfo = readUid(pid);
-  if (!uidInfo) return null;
-  const argv = splitNull(readText('/proc/' + pid + '/cmdline'));
-  let exe = '';
-  try { exe = fs.readlinkSync('/proc/' + pid + '/exe'); } catch (_) { exe = ''; }
-  let cwd = '';
-  try { cwd = fs.readlinkSync('/proc/' + pid + '/cwd'); } catch (_) { cwd = ''; }
-  const envRaw = readText('/proc/' + pid + '/environ') || '';
+  const statRead = readText('/proc/' + pid + '/stat', 'stat');
+  if (statRead.gone) return null;
+  const stat = parseStat(statRead.text);
+  if (!stat) throw observationError('stat', { code: 'INVALID_CONTENT' });
+  if (stat.state === 'Z') return null;
+  const uidRead = readText('/proc/' + pid + '/status', 'status');
+  if (uidRead.gone) return null;
+  const uidInfo = parseUid(uidRead.text);
+  if (!uidInfo) throw observationError('status', { code: 'INVALID_CONTENT' });
+  const argvRead = readText('/proc/' + pid + '/cmdline', 'cmdline');
+  if (argvRead.gone) return null;
+  const argv = splitNull(argvRead.text);
+  const exeRead = readLink('/proc/' + pid + '/exe', 'exe');
+  if (exeRead.gone) return null;
+  const cwdRead = readLink('/proc/' + pid + '/cwd', 'cwd');
+  if (cwdRead.gone) return null;
+  const envRead = readText('/proc/' + pid + '/environ', 'environ');
+  if (envRead.gone) return null;
   const env = {};
   let hasPassword = false;
-  for (const item of envRaw.split('\0')) {
+  for (const item of envRead.text.split('\0')) {
     const eq = item.indexOf('=');
     if (eq < 1) continue;
     const key = item.slice(0, eq);
@@ -60,9 +108,11 @@ function readProc(pid) {
       hasPassword = true;
     }
   }
-  let comm = '';
-  try { comm = fs.readFileSync('/proc/' + pid + '/comm', 'utf8').trim(); } catch (_) { comm = ''; }
-  return { pid, state: stat.state, ppid: stat.ppid, startTicks: stat.startTicks, uid: uidInfo.uid, euid: uidInfo.euid, argv, exe, cwd, env, hasPassword, comm };
+  const commRead = readText('/proc/' + pid + '/comm', 'comm');
+  if (commRead.gone) return null;
+  const comm = commRead.text.trim();
+  if (!comm) throw observationError('comm', { code: 'INVALID_CONTENT' });
+  return { pid, state: stat.state, ppid: stat.ppid, startTicks: stat.startTicks, uid: uidInfo.uid, euid: uidInfo.euid, argv, exe: exeRead.target, cwd: cwdRead.target, env, hasPassword, comm };
 }
 function isExactServer(p) {
   if (!p || p.state === 'Z') return false;
@@ -112,22 +162,33 @@ function decodeV6(hex) {
 }
 function scanListeners(pidList) {
   const inodePid = new Map();
+  const disappeared = new Set();
   for (const pid of pidList) {
-    let fds = [];
-    try { fds = fs.readdirSync('/proc/' + pid + '/fd'); } catch (_) { continue; }
+    let fds;
+    try { fds = fs.readdirSync('/proc/' + pid + '/fd'); }
+    catch (err) {
+      if (isProcessGone(err)) { disappeared.add(pid); continue; }
+      throw observationError('fd', err);
+    }
+    if (!Array.isArray(fds)) throw observationError('fd', { code: 'INVALID_CONTENT' });
     for (const fd of fds) {
-      let target = '';
-      try { target = fs.readlinkSync('/proc/' + pid + '/fd/' + fd); } catch (_) { continue; }
+      let target;
+      try { target = fs.readlinkSync('/proc/' + pid + '/fd/' + fd); }
+      catch (err) {
+        if (isProcessGone(err)) continue;
+        throw observationError('fdlink', err);
+      }
+      if (typeof target !== 'string') throw observationError('fdlink', { code: 'INVALID_CONTENT' });
       if (target.startsWith('socket:[') && target.endsWith(']')) {
         const inode = target.slice(8, -1);
         if (!inodePid.has(inode)) inodePid.set(inode, pid);
       }
     }
   }
-  const result = [];
+  const listeners = [];
   for (const spec of [{ file: '/proc/net/tcp', family: 'tcp' }, { file: '/proc/net/tcp6', family: 'tcp6' }]) {
-    const text = readText(spec.file);
-    if (!text) continue;
+    const text = readNetTable(spec.file);
+    if (text.length === 0) continue;
     for (const line of text.split('\n').slice(1)) {
       const parts = line.trim().split(/\s+/);
       if (parts.length < 10) continue;
@@ -137,10 +198,10 @@ function scanListeners(pidList) {
       const port = parseInt(local[1], 16);
       const inode = parts[9];
       const address = spec.family === 'tcp' ? decodeV4(local[0]) : decodeV6(local[0]);
-      result.push({ family: spec.family, address, port, pid: inodePid.has(inode) ? inodePid.get(inode) : null });
+      listeners.push({ family: spec.family, address, port, pid: inodePid.has(inode) ? inodePid.get(inode) : null });
     }
   }
-  return result;
+  return { listeners, disappeared };
 }
 function relayMatches(p) {
   if (p.state === 'Z') return false;
@@ -159,12 +220,26 @@ function relayMatches(p) {
 }
 
 try {
-  const pids = fs.readdirSync('/proc').filter((x) => /^[0-9]+$/.test(x)).map((x) => Number(x));
-  const procs = [];
+  const entries = fs.readdirSync('/proc');
+  if (!Array.isArray(entries)) throw observationError('proc', { code: 'INVALID_CONTENT' });
+  const pids = [];
+  for (const entry of entries) {
+    if (typeof entry !== 'string' || !/^[0-9]+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (!Number.isSafeInteger(pid) || pid <= 0) throw observationError('proc', { code: 'INVALID_CONTENT' });
+    pids.push(pid);
+  }
+  const rawProcs = [];
   for (const pid of pids) {
     const p = readProc(pid);
-    if (p && p.state !== 'Z') procs.push(p);
+    if (p && p.state !== 'Z') rawProcs.push(p);
   }
+  const scan = scanListeners(rawProcs.map((p) => p.pid));
+  const gone = scan.disappeared;
+  const procs = gone.size ? rawProcs.filter((p) => !gone.has(p.pid)) : rawProcs;
+  const listeners = gone.size
+    ? scan.listeners.map((l) => (l.pid !== null && gone.has(l.pid) ? Object.assign({}, l, { pid: null }) : l))
+    : scan.listeners;
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const children = new Map();
   for (const p of procs) {
@@ -193,7 +268,6 @@ try {
       extraOpenCode.push({ pid: p.pid, ppid: p.ppid, kind: isService ? 'service' : 'other', startTicks: p.startTicks });
     }
   }
-  const listeners = scanListeners(procs.map((p) => p.pid));
   const relayProcesses = procs.filter(relayMatches).map((p) => ({ pid: p.pid, ppid: p.ppid, startTicks: p.startTicks }));
   fs.writeSync(1, JSON.stringify({ ok: true, exactServers, extraOpenCode, listeners, relayProcesses }) + '\n');
 } catch (e) {

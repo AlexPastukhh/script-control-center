@@ -484,6 +484,7 @@ try {
     $script:Sim.Guard.Running = $false
     $r = Invoke-SimStatus
     Assert-Equal $r.Status 'STOPPED_CONTAINER_STOPPED' 'container stopped status'
+    Assert-Equal $r.Fields['RELAY_PROCESSES'] 'UNKNOWN' 'uninspected container reports unknown relay count'
     Assert-Equal $script:Sim.NodeCalls.inspect $inspectBefore 'container stopped status does not inspect Linux processes'
 
     # 2. Clean Start, secret handling, DPAPI/TLS preservation, idempotent repeated Start/Status.
@@ -1245,6 +1246,88 @@ try {
     Assert-Equal @($script:Sim.ProxyProcesses).Count 1 'absent-Server replacement decline preserves Proxy'
     Assert-Equal $script:Sim.StartCalls 0 'absent-Server replacement decline starts no Server'
     Assert-Equal @($script:Sim.StopRequests).Count 0 'absent-Server replacement decline writes no stop request'
+
+    # 23i. Regression: unified orphan-relay/STOPPED_CLEAN criteria and unreliable diagnostics across actions.
+    Reset-Sim
+    $stEmpty = Invoke-SimStatus
+    Assert-Equal $stEmpty.Status 'STOPPED_CLEAN' 'verified empty inventory status clean'
+    Assert-Equal $stEmpty.ExitCode 0 'verified empty inventory status exit 0'
+    Assert-Equal $stEmpty.Fields['RELAY_PROCESSES'] '0' 'verified empty inventory reports zero relay count'
+    $recEmpty = Invoke-SimRecover
+    Assert-Equal $recEmpty.Status 'STOPPED_CLEAN' 'verified empty inventory recover clean'
+    Assert-Equal $recEmpty.ExitCode 0 'verified empty inventory recover exit 0'
+    Assert-Equal $recEmpty.Fields['RELAY_PROCESSES'] '0' 'verified empty inventory recover reports zero relay count'
+    $startEmpty = Invoke-SimStart
+    Assert-Equal $startEmpty.Status 'RUNNING_HEALTHY' 'verified empty inventory start succeeds'
+    Assert-Equal $script:Sim.StartCalls 1 'verified empty inventory start called server start once'
+
+    Reset-Sim
+    $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' })
+    $stOrphan = Invoke-SimStatus
+    Assert-Equal $stOrphan.Status 'PARTIAL_ORPHAN_RELAY' 'orphan relay status detected'
+    Assert-Equal $stOrphan.ExitCode 2 'orphan relay status exit 2'
+    Assert-Equal $stOrphan.Fields['RELAY_PROCESSES'] '1' 'orphan relay status reports count 1'
+    $recOrphan = Invoke-SimRecover
+    Assert-Equal $recOrphan.Status 'PARTIAL_ORPHAN_RELAY' 'orphan relay recover refuses with partial status'
+    Assert-Equal $recOrphan.ExitCode 2 'orphan relay recover exit 2'
+    Assert-Equal $recOrphan.Fields['RELAY_PROCESSES'] '1' 'orphan relay recover reports count 1'
+    Assert-True (-not $recOrphan.WaitRequired) 'orphan relay recover starts no supervisor'
+    Assert-Equal $script:Sim.PromptCount 0 'orphan relay recover prompts nothing'
+    Assert-Equal $script:Sim.StartCalls 0 'orphan relay recover starts no Server'
+    Assert-Equal $script:Sim.TerminateCalls 0 'orphan relay recover terminates nothing'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'orphan relay recover writes no stop request'
+    Assert-ThrowsCode { Invoke-SimStart } 'OPENCODE_START_RELAY_PROCESSES_REMAIN'
+    Assert-Equal $script:Sim.PromptCount 0 'orphan relay start prompts nothing'
+    Assert-Equal $script:Sim.StartCalls 0 'orphan relay start starts no Server'
+    Assert-Equal $script:Sim.TerminateCalls 0 'orphan relay start terminates nothing'
+    Assert-Equal $script:Sim.NodeCalls.start 0 'orphan relay start invokes no start helper'
+    Assert-Equal $script:Sim.NodeCalls.terminate 0 'orphan relay start invokes no terminate helper'
+    Assert-True (-not $script:Sim.LockBusy) 'orphan relay start releases lifecycle mutex'
+    $oldStopServerTimeout = $script:OCStopServerTimeoutMs
+    $script:OCStopServerTimeoutMs = 80
+    try {
+        Assert-ThrowsCode { Invoke-SimStop } 'OPENCODE_STOP_RELAY_PROCESSES_REMAIN'
+    } finally { $script:OCStopServerTimeoutMs = $oldStopServerTimeout }
+    Assert-Equal $script:Sim.TerminateCalls 0 'orphan relay stop terminates nothing'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'orphan relay stop writes no stop request'
+    Assert-True (-not $script:Sim.LockBusy) 'orphan relay stop releases lifecycle mutex'
+
+    Reset-Sim
+    $script:Sim.Server = New-SimServer
+    Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
+    $script:Sim.Server = $null
+    $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' })
+    $recOrphanProxy = Invoke-SimRecover
+    Assert-Equal $recOrphanProxy.Status 'PARTIAL_ORPHAN_RELAY' 'orphan relay with managed Proxy still refuses recover'
+    Assert-Equal $recOrphanProxy.ExitCode 2 'orphan relay with managed Proxy recover exit 2'
+    Assert-Equal $recOrphanProxy.Fields['RELAY_PROCESSES'] '1' 'orphan relay with managed Proxy reports count 1'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 1 'orphan relay recover leaves managed Proxy running'
+    Assert-Equal $script:Sim.ConfirmationCount 0 'orphan relay recover blocks before owner confirmation'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'orphan relay recover does not stop managed Proxy'
+    Assert-Equal $script:Sim.StartCalls 0 'orphan relay recover does not start Server'
+
+    Reset-Sim
+    $script:Sim.InspectOverride = [pscustomobject]@{ ok = $false; error = 'INSPECT_HELPER_FAILED' }
+    Assert-ThrowsCode { Invoke-SimStatus } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-ThrowsCode { Invoke-SimStart } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-ThrowsCode { Invoke-SimRecover } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-ThrowsCode { Invoke-SimStop } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-Equal $script:Sim.PromptCount 0 'failed diagnostics transitions prompt nothing'
+    Assert-Equal $script:Sim.StartCalls 0 'failed diagnostics transitions start nothing'
+    Assert-Equal $script:Sim.TerminateCalls 0 'failed diagnostics transitions terminate nothing'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'failed diagnostics transitions write no stop request'
+    Assert-True (-not $script:Sim.LockBusy) 'failed diagnostics transitions release lifecycle mutex'
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; exactServers = @(); extraOpenCode = @(); listeners = @()
+    }
+    Assert-ThrowsCode { Invoke-SimStart } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-ThrowsCode { Invoke-SimRecover } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-Equal $script:Sim.StartCalls 0 'malformed diagnostics start starts nothing'
+    Assert-Equal $script:Sim.NodeCalls.start 0 'malformed diagnostics start invokes no start helper'
+    Assert-Equal $script:Sim.TerminateCalls 0 'malformed diagnostics transitions terminate nothing'
+    Assert-Equal $script:Sim.PromptCount 0 'malformed diagnostics transitions prompt nothing'
+    Assert-True (-not $script:Sim.LockBusy) 'malformed diagnostics transitions release lifecycle mutex'
+    $script:Sim.InspectOverride = $null
 
     # 23b. Foreground supervisor WaitForExit cleanup runs outside mutex and removes only its lifecycle files.
     Reset-Sim

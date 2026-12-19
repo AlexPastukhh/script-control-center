@@ -4,13 +4,87 @@ Never executes Windows PowerShell, Docker, OpenCode, Proxy, or a live endpoint.
 """
 from pathlib import Path
 import hashlib
+import json
+import os
 import re
+import shutil
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parent
 CORE = ROOT / "OpenCode-Lifecycle.ps1"
 PROXY = ROOT / "opencode-proxy"
 HELPERS = PROXY / "helpers"
+NODE = shutil.which("node")
+
+INSPECT_VM_HARNESS = r'''
+const realFs = require('fs');
+const vm = require('vm');
+const scenario = JSON.parse(realFs.readFileSync(0, 'utf8'));
+const source = realFs.readFileSync(process.env.INSPECT_HELPER, 'utf8');
+function makeError(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
+}
+function makeReader(map, errors) {
+  return function(path) {
+    if (Object.prototype.hasOwnProperty.call(errors, path)) throw makeError(errors[path]);
+    if (Object.prototype.hasOwnProperty.call(map, path)) return map[path];
+    throw makeError('ENOENT');
+  };
+}
+let output = '';
+const mockFs = {
+  readFileSync: makeReader(scenario.files || {}, scenario.fileErrors || {}),
+  readlinkSync: makeReader(scenario.links || {}, scenario.linkErrors || {}),
+  readdirSync: makeReader(scenario.dirs || {}, scenario.dirErrors || {}),
+  writeSync: function(fd, data) {
+    if (fd !== 1) throw new Error('unexpected fd');
+    output += String(data);
+    return String(data).length;
+  }
+};
+const sandbox = {
+  require: function(name) {
+    if (name === 'fs') return mockFs;
+    if (name === 'crypto') return require('crypto');
+    throw new Error('unexpected require ' + name);
+  },
+  Buffer: Buffer,
+  process: { exit: function() {} },
+  console: console
+};
+vm.runInNewContext(source, sandbox, { filename: 'inspect.js' });
+process.stdout.write(output);
+'''
+
+TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+def inspect_proc_stat(pid, state="S", ppid="1", start_ticks="12345"):
+    return f"{pid} (node) {state} {ppid} " + " ".join(["0"] * 17) + f" {start_ticks}\n"
+
+def inspect_base_scenario():
+    return {
+        "dirs": {"/proc": ["123", "net", "self"], "/proc/123/fd": ["0"]},
+        "files": {
+            "/proc/123/stat": inspect_proc_stat("123"),
+            "/proc/123/status": "Name:\tnode\nUid:\t1000\t1000\t1000\t1000\n",
+            "/proc/123/cmdline": "node\0worker.js\0",
+            "/proc/123/environ": "HOME=/home/node\0",
+            "/proc/123/comm": "node\n",
+            "/proc/net/tcp": TCP_HEADER,
+            "/proc/net/tcp6": TCP_HEADER,
+        },
+        "links": {
+            "/proc/123/exe": "/usr/bin/node",
+            "/proc/123/cwd": "/workspace/repo",
+            "/proc/123/fd/0": "pipe:[1]",
+        },
+        "fileErrors": {},
+        "linkErrors": {},
+        "dirErrors": {},
+    }
 
 
 class OpenCodeLifecycleContract(unittest.TestCase):
@@ -377,6 +451,138 @@ class OpenCodeLifecycleContract(unittest.TestCase):
                       "OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK",
                       "OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED",
                       "never re-ACLed", "atomic same-directory replacement"):
+            self.assertIn(token, doc)
+
+    def _run_inspect_vm(self, scenario):
+        self.assertIsNotNone(NODE, "Node.js is required for inspect.js VM regression tests")
+        env = dict(os.environ)
+        env["INSPECT_HELPER"] = str(HELPERS / "inspect.js")
+        proc = subprocess.run(
+            [NODE, "-e", INSPECT_VM_HARNESS], input=json.dumps(scenario),
+            text=True, capture_output=True, env=env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, proc.stdout + proc.stderr)
+        return json.loads(lines[-1])
+
+    @unittest.skipUnless(NODE, "Node.js runtime required for real inspect.js VM regression tests")
+    def test_inspect_helper_vm_observation_reliability(self):
+        # Truly empty inventory with readable proc tables is confirmed absence.
+        empty = {
+            "dirs": {"/proc": ["net", "self", "sys"]},
+            "files": {"/proc/net/tcp": TCP_HEADER, "/proc/net/tcp6": TCP_HEADER},
+            "links": {}, "fileErrors": {}, "linkErrors": {}, "dirErrors": {},
+        }
+        result = self._run_inspect_vm(empty)
+        self.assertEqual(result, {
+            "ok": True, "exactServers": [], "extraOpenCode": [],
+            "listeners": [], "relayProcesses": [],
+        })
+
+        # Normal process disappearance at any applicable /proc read is not an error.
+        gone_cases = [
+            ("fileErrors", "/proc/123/stat", "ENOENT"),
+            ("fileErrors", "/proc/123/stat", "ESRCH"),
+            ("fileErrors", "/proc/123/status", "ENOENT"),
+            ("fileErrors", "/proc/123/cmdline", "ENOENT"),
+            ("linkErrors", "/proc/123/exe", "ENOENT"),
+            ("linkErrors", "/proc/123/cwd", "ESRCH"),
+            ("fileErrors", "/proc/123/environ", "ENOENT"),
+            ("fileErrors", "/proc/123/comm", "ENOENT"),
+            ("dirErrors", "/proc/123/fd", "ENOENT"),
+        ]
+        for bucket, path, code in gone_cases:
+            with self.subTest(gone=path, code=code):
+                scenario = inspect_base_scenario()
+                scenario[bucket][path] = code
+                result = self._run_inspect_vm(scenario)
+                self.assertTrue(result.get("ok"), result)
+                self.assertEqual(result["exactServers"], [])
+                self.assertEqual(result["extraOpenCode"], [])
+                self.assertEqual(result["listeners"], [])
+                self.assertEqual(result["relayProcesses"], [])
+
+        # Read errors that do not prove disappearance must not look like empty inventory.
+        inaccessible_cases = [
+            ("dirErrors", "/proc", "EACCES"),
+            ("fileErrors", "/proc/123/stat", "EACCES"),
+            ("fileErrors", "/proc/123/status", "EACCES"),
+            ("fileErrors", "/proc/123/cmdline", "EACCES"),
+            ("linkErrors", "/proc/123/exe", "EACCES"),
+            ("linkErrors", "/proc/123/cwd", "EACCES"),
+            ("fileErrors", "/proc/123/environ", "EACCES"),
+            ("fileErrors", "/proc/123/comm", "EACCES"),
+            ("dirErrors", "/proc/123/fd", "EACCES"),
+            ("linkErrors", "/proc/123/fd/0", "EACCES"),
+            ("fileErrors", "/proc/net/tcp", "EACCES"),
+            ("fileErrors", "/proc/net/tcp6", "EACCES"),
+            ("fileErrors", "/proc/net/tcp", "ENOENT"),
+        ]
+        for bucket, path, code in inaccessible_cases:
+            with self.subTest(inaccessible=path, code=code):
+                scenario = inspect_base_scenario()
+                scenario[bucket][path] = code
+                result = self._run_inspect_vm(scenario)
+                self.assertFalse(result.get("ok"), result)
+                self.assertEqual(result.get("error"), "INSPECT_HELPER_FAILED")
+
+        # Real exact-server and listener inventory still works through the same VM seam.
+        server = {
+            "dirs": {"/proc": ["777", "net"], "/proc/777/fd": ["5"]},
+            "files": {
+                "/proc/777/stat": inspect_proc_stat("777"),
+                "/proc/777/status": "Name:\topencode\nUid:\t1000\t1000\t1000\t1000\n",
+                "/proc/777/cmdline": "\x00".join([
+                    "/workspace/repo/.fortis-opencode/bin/opencode", "serve",
+                    "--hostname", "127.0.0.1", "--port", "4096", ""]),
+                "/proc/777/environ": (
+                    "HOME=/home/node\0"
+                    "XDG_CONFIG_HOME=/workspace/repo/.fortis-opencode/config\0"
+                    "XDG_DATA_HOME=/workspace/repo/.fortis-opencode/data\0"
+                    "XDG_STATE_HOME=/workspace/repo/.fortis-opencode/state\0"
+                    "OPENCODE_PASSWORD=test-canary\0"
+                ),
+                "/proc/777/comm": "opencode\n",
+                "/proc/net/tcp": TCP_HEADER + "   0: 0100007F:1000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 4242 1 0000000000000000 100 0 0 10 0\n",
+                "/proc/net/tcp6": TCP_HEADER,
+            },
+            "links": {
+                "/proc/777/exe": "/workspace/repo/.fortis-opencode/lib/node_modules/@opencode/cli/bin/opencode.exe",
+                "/proc/777/cwd": "/workspace/repo",
+                "/proc/777/fd/5": "socket:[4242]",
+            },
+            "fileErrors": {}, "linkErrors": {}, "dirErrors": {},
+        }
+        result = self._run_inspect_vm(server)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(len(result["exactServers"]), 1)
+        self.assertEqual(result["exactServers"][0]["pid"], 777)
+        self.assertEqual(result["exactServers"][0]["descendants"], [])
+        self.assertEqual(result["listeners"], [
+            {"family": "tcp", "address": "127.0.0.1", "port": 4096, "pid": 777}
+        ])
+        self.assertEqual(result["extraOpenCode"], [])
+        self.assertEqual(result["relayProcesses"], [])
+
+    def test_orphan_relay_and_diagnostics_consistency_contract(self):
+        core = CORE.read_text(encoding="utf-8")
+        inspect_js = (HELPERS / "inspect.js").read_text(encoding="utf-8")
+        for token in ("Test-OCServerOrphanRelay", "OPENCODE_START_RELAY_PROCESSES_REMAIN",
+                      "PARTIAL_ORPHAN_RELAY", "RELAY_PROCESSES = 'UNKNOWN'"):
+            self.assertIn(token, core)
+        status_fn = core[core.index("function Invoke-OCLifecycleStatus"):core.index("function Start-OCProxyForServer")]
+        start_fn = core[core.index("function Invoke-OCStartTransition"):core.index("function Wait-OCSupervisedProxy")]
+        recover_fn = core[core.index("function Invoke-OCRecoverTransition"):core.index("function Invoke-OCStopAction")]
+        self.assertIn("Test-OCServerOrphanRelay -Server $server", status_fn)
+        self.assertIn("Test-OCServerOrphanRelay -Server $server", start_fn)
+        self.assertIn("Test-OCServerOrphanRelay -Server $server", recover_fn)
+        for token in ("isProcessGone", "ENOENT", "ESRCH", "observationError", "readNetTable"):
+            self.assertIn(token, inspect_js)
+        self.assertNotIn("catch (_) { exe = ''; }", inspect_js)
+        self.assertNotIn("catch (_) { comm = ''; }", inspect_js)
+        doc = (ROOT / "docs/OPENCODE-LIFECYCLE.md").read_text(encoding="utf-8")
+        for token in ("PARTIAL_ORPHAN_RELAY", "OPENCODE_START_RELAY_PROCESSES_REMAIN",
+                      "EACCES", "ENOENT", "ESRCH"):
             self.assertIn(token, doc)
 
 
