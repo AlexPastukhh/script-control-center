@@ -70,6 +70,30 @@ foreach ($rel in $required) {
         throw "Missing file in Script Center Git clone: $rel"
     }
 }
+# The retired Qwen SSE launcher must stay a fail-closed tombstone and the old
+# import manifest must not regain an active row; updates never re-activate it.
+$qwenLauncher = Join-Path $repo 'Start-Qwen-Fortis-MCP.ps1'
+$qwenImport = Join-Path $repo 'TEXT-IMPORT-QWEN-MCP.txt'
+if (-not (Test-Path -LiteralPath $qwenLauncher -PathType Leaf)) {
+    throw 'Retired Qwen SSE launcher tombstone is missing from Script Center Git clone.'
+}
+$qwenLauncherText = Get-Content -LiteralPath $qwenLauncher -Raw -Encoding UTF8 -ErrorAction Stop
+$qwenLines = @($qwenLauncherText -split "\r?\n" | Where-Object { $_.Trim().Length -gt 0 })
+$expectedRetiredLine = "throw 'FORTIS_QWEN_LEGACY_SSE_RETIRED: Start-Qwen-Fortis-MCP.ps1 was retired from production. No Qwen CDP/SSE launcher was started. Backup: Git history and owner-local Script Catalog backups; use the Qwen STDIO route owned by qwen-fortis/stdio.'"
+if ($qwenLines.Count -ne 2 -or $qwenLines[0] -cne '#requires -Version 5.1' -or
+    $qwenLines[1] -cne $expectedRetiredLine) {
+    throw 'Qwen SSE launcher is not the reviewed fail-closed tombstone; refusing Script Center update.'
+}
+if (-not (Test-Path -LiteralPath $qwenImport -PathType Leaf)) {
+    throw 'Retired Qwen SSE import manifest is missing from Script Center Git clone.'
+}
+$qwenImportActive = @(Get-Content -LiteralPath $qwenImport -Encoding UTF8 -ErrorAction Stop | Where-Object {
+    $line = $_.Trim()
+    $line.Length -gt 0 -and -not $line.StartsWith('#')
+})
+if ($qwenImportActive.Count -ne 0) {
+    throw 'Retired Qwen SSE import manifest contains active entries; refusing Script Center update.'
+}
 $resolver = Join-Path $repo 'Get-TunnelWindowsMirror.ps1'
 . $resolver
 $mirror = Get-FortisTunnelWindowsMirror -ScriptCenterRoot $repo

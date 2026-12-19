@@ -19,5 +19,12 @@ Preview перед Apply, проверка exact manifest/clone/ACL/Guard,
 не восстанавливать Git PAT helper и не обходить Gateway в Docker. Git source
 update не доказывает Windows runtime/reconnect.
 
+Paired update также проверяет, что retired Qwen SSE launcher остаётся точным
+fail-closed tombstone (`FORTIS_QWEN_LEGACY_SSE_RETIRED`), retired import
+manifest не содержит активных строк, а update не импортирует и не запускает
+Qwen. Локальные Qwen-записи каталога/профилей/backups владелец очищает
+отдельно в UI; обычный запуск Qwen и STDIO lifecycle принадлежат
+`qwen-fortis/stdio`.
+
 **Готово:** owner-verified source hashes, чистые правильные Windows main clones
 и нужные Guard Preview; без автоматического запуска/рестарта worker.
