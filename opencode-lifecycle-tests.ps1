@@ -22,6 +22,9 @@ $script:OCServerReadyTimeoutMs = 300
 $script:OCProxyReadyTimeoutMs = 200
 $script:OCStopProxyTimeoutMs = 300
 $script:OCStopServerTimeoutMs = 300
+$script:RealEnsureOCPilotTLS = (Get-Command Ensure-OCPilotTLS -CommandType Function).ScriptBlock
+$script:RealGetOCListenerPort = (Get-Command Get-OCListenerPort -CommandType Function).ScriptBlock
+$script:RealReadOCPlainSecret = (Get-Command Read-OCPlainSecret -CommandType Function).ScriptBlock
 
 $script:TestCount = 0
 function Assert-True { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw ('OC_TEST_FAILED: ' + $Message) }; $script:TestCount++ }
@@ -43,10 +46,20 @@ function Assert-NoSecret {
 }
 
 # Override Windows-only ACL checks; reparse checks remain active for stale-state symlink tests.
-function Set-OCPrivateAcl { param([string]$Path, [string]$Label, [bool]$Directory) }
+function Set-OCPrivateAcl {
+    param([string]$Path, [string]$Label, [bool]$Directory)
+    if ($null -ne $script:Sim) {
+        $script:Sim.AclSetCount = [int]($script:Sim.AclSetCount) + 1
+        $script:Sim.AclSetLabels = @($script:Sim.AclSetLabels) + @([string]$Label)
+    }
+}
 function Assert-OCPrivateAcl {
     param([string]$Path, [string]$Label)
-    if (-not (Test-Path -LiteralPath $Path)) { throw ('OC_TEST_ACL_MISSING=' + $Label) }
+    if (-not (Test-Path -LiteralPath $Path)) { throw ('OPENCODE_ACL_MISSING=' + $Label) }
+    if ($null -ne $script:Sim -and -not [string]::IsNullOrEmpty([string]$script:Sim.AclFailLabel) -and
+        [string]$script:Sim.AclFailLabel -ceq [string]$Label) {
+        throw ('OPENCODE_ACL_TEST_FAILURE=' + $Label)
+    }
 }
 
 function Write-OCDpapiFile {
@@ -128,6 +141,10 @@ function Reset-Sim {
         TlsTrusted = $true; BuildFail = $false; GoPreflightFail = $false;
         StartFail = $false; TerminateIgnore = $false; StopProxyTimeout = $false;
         OnProxyStopped = $null; LockBusy = $false; LockAcquireCount = 0; LockReleaseCount = 0;
+        AclSetCount = 0; AclSetLabels = @(); AclFailLabel = '';
+        RawListenerRows = @(); RawListenerError = $false;
+        ConfirmationCount = 0; ConfirmationYes = $true; ConfirmationFail = $false; OnConfirm = $null;
+        InspectOverride = $null;
         Password = 'OPENCODE_TEST_CANARY_PASSWORD_9f3a'; PromptCount = 0; PromptFail = $false;
         NodeCalls = @{ inspect = 0; probe = 0; start = 0; terminate = 0 };
         ProxyProcessStartFail = $false; LastProxyConfig = $null; LastProxyProcess = $null;
@@ -136,7 +153,7 @@ function Reset-Sim {
         ActiveSessions = 0; RunningShells = 0; PendingPermissions = 0; PendingForms = 0;
         Events = New-Object System.Collections.ArrayList
         Probe = [pscustomobject]@{
-            AuthFail = $false; FailAll = $false; InfoFail = $false;
+            AuthFail = $false; FailAll = $false; InfoFail = $false; UnauthFail = $false;
             Active = 0; Shell = 0; Permission = 0; Form = 0; ShapeInvalid = $false;
             PidOverride = $null; Version = '2.5.1'
         }
@@ -192,6 +209,19 @@ function Read-OCPlainSecret {
     return [string]($script:Sim.Password)
 }
 
+function Read-OCConfirmation {
+    param([string]$Prompt)
+    $script:Sim.ConfirmationCount = [int]($script:Sim.ConfirmationCount) + 1
+    if ($script:Sim.ConfirmationFail) { throw 'OPENCODE_CONFIRMATION_UNAVAILABLE' }
+    if ($null -ne $script:Sim.OnConfirm) { & $script:Sim.OnConfirm }
+    return [bool]$script:Sim.ConfirmationYes
+}
+
+function Get-OCNetTcpConnectionRows {
+    if ($script:Sim.RawListenerError) { throw 'OPENCODE_LISTENER_INSPECTION_FAILED' }
+    return @($script:Sim.RawListenerRows)
+}
+
 function Enter-OCLifecycleMutex {
     if ($script:Sim.LockBusy) { throw 'OPENCODE_LIFECYCLE_BUSY' }
     $script:Sim.LockBusy = $true
@@ -219,6 +249,7 @@ function Invoke-OCContainerNode {
     if ($script:Sim.NodeCalls.ContainsKey($Mode)) { $script:Sim.NodeCalls[$Mode]++ }
     [void]$script:Sim.Events.Add($Mode)
     if ($Mode -eq 'inspect') {
+        if ($null -ne $script:Sim.InspectOverride) { return $script:Sim.InspectOverride }
         $exact = @()
         if ($null -ne $script:Sim.Server) {
             $desc = @($script:Sim.Descendants)
@@ -247,6 +278,14 @@ function Invoke-OCContainerNode {
     }
     if ($Mode -eq 'probe') {
         if ($script:Sim.Probe.FailAll) { return [pscustomobject]@{ ok = $false; error = 'PROBE_HELPER_FAILED' } }
+        $unauth = if ($script:Sim.Probe.UnauthFail) { [pscustomobject]@{ ok = $false; code = 'UNAUTH_ACCEPTED' } } else { [pscustomobject]@{ ok = $true } }
+        if (-not $unauth.ok) {
+            return [pscustomobject]@{
+                ok = $true; unauth = $unauth; info = [pscustomobject]@{ ok = $false; code = 'UNAUTH_CHECK_FAILED' }
+                active = [pscustomobject]@{ ok = $false; code = 'SKIPPED' }; shell = [pscustomobject]@{ ok = $false; code = 'SKIPPED' }
+                permission = [pscustomobject]@{ ok = $false; code = 'SKIPPED' }; form = [pscustomobject]@{ ok = $false; code = 'SKIPPED' }
+            }
+        }
         $infoOk = (-not $script:Sim.Probe.AuthFail) -and (-not $script:Sim.Probe.InfoFail)
         $code = if ($script:Sim.Probe.AuthFail) { 'AUTH_FAILED' } elseif ($script:Sim.Probe.InfoFail) { 'NETWORK_ERROR' } else { '' }
         $info = if ($infoOk) {
@@ -259,7 +298,7 @@ function Invoke-OCContainerNode {
         $shell = if ($subOk) { [pscustomobject]@{ ok = $true; count = [int]($script:Sim.Probe.Shell) } } else { [pscustomobject]@{ ok = $false; code = 'SKIPPED' } }
         $perm = if ($subOk) { [pscustomobject]@{ ok = $true; count = [int]($script:Sim.Probe.Permission) } } else { [pscustomobject]@{ ok = $false; code = 'SKIPPED' } }
         $form = if ($subOk) { [pscustomobject]@{ ok = $true; count = [int]($script:Sim.Probe.Form) } } else { [pscustomobject]@{ ok = $false; code = 'SKIPPED' } }
-        return [pscustomobject]@{ ok = $true; info = $info; active = $active; shell = $shell; permission = $perm; form = $form }
+        return [pscustomobject]@{ ok = $true; unauth = $unauth; info = $info; active = $active; shell = $shell; permission = $perm; form = $form }
     }
     if ($Mode -eq 'start') {
         $script:Sim.StartCalls++
@@ -408,6 +447,30 @@ function Get-SimFileTexts {
         }
     }
     return $parts
+}
+
+
+function New-FakeTLSProxyScript {
+    param($Paths)
+    $scriptPath = Join-Path $Paths.StateRoot 'fake-tls-proxy.ps1'
+    $marker = Join-Path $Paths.StateRoot 'fake-tls-invoked.marker'
+    $escapedMarker = $marker.Replace("'", "''")
+    $content = @"
+`$ErrorActionPreference = 'Stop'
+`$tls = `$args[`$args.Count - 1]
+[IO.File]::WriteAllText('$escapedMarker', 'invoked')
+foreach (`$name in @('ca.crt','server.crt','server.key')) {
+    `$path = Join-Path `$tls `$name
+    if (-not (Test-Path -LiteralPath `$path)) {
+        [IO.File]::WriteAllText(`$path, ('TEST-TLS-' + `$name), (New-Object System.Text.UTF8Encoding(`$false)))
+    }
+}
+Write-Output 'TLS_CA_DER_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+Write-Output 'TLS_CA_PEM_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+Write-Output 'TLS_CA_THUMBPRINT=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+"@
+    [IO.File]::WriteAllText($scriptPath, $content, (New-Object System.Text.UTF8Encoding($false)))
+    return $scriptPath
 }
 
 try {
@@ -772,7 +835,7 @@ try {
     Reset-Sim
     $script:Sim.Server = New-SimServer
     Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
-    $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001 }, [pscustomobject]@{ pid = 9002 })
+    $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' }, [pscustomobject]@{ pid = 9002; ppid = 1; startTicks = '12' })
     $st = Invoke-SimStatus
     Assert-Equal $st.Status 'RUNNING_HEALTHY' 'relay processes reported without false conflict'
     Assert-Equal $st.Fields['RELAY_PROCESSES'] '2' 'relay count reported'
@@ -847,6 +910,7 @@ try {
     Assert-True $r.WaitRequired 'recover missing proxy with active work starts Proxy'
     Assert-Equal $r.Status 'RUNNING_HEALTHY' 'recover missing proxy active work healthy'
     Assert-Equal $script:Sim.TerminateCalls 0 'active Server not stopped by missing-proxy recover'
+    Assert-Equal $script:Sim.ConfirmationCount 0 'missing-proxy recovery requires no replacement confirmation'
     $st = Invoke-SimStatus
     Assert-Equal $st.Status 'RUNNING_HEALTHY' 'status healthy while active work exists'
     Assert-Equal $st.Fields['ACTIVE_SESSIONS'] '1' 'status reports active count'
@@ -892,6 +956,8 @@ try {
     Assert-True ([string]$r.InstanceId -cne $oldInstance) 'stale pin recover allocates new Proxy instance'
     Assert-Equal ([string]($script:Sim.LastProxyConfig.containerId)) ('b' * 64) 'new Proxy pinned current container'
     Assert-Equal $dpapiHash (Get-OCFileSha256 -Path $script:Paths.AuthSecretFile) 'stale pin recover preserves DPAPI'
+    Assert-Equal $script:Sim.ConfirmationCount 1 'stale pin recover required owner confirmation'
+    Assert-Equal $script:Sim.TerminateCalls 0 'stale pin recovery never terminates Server'
 
     # 22. TLS trust failure after Server start is a diagnosed partial failure; Recover can finish.
     Reset-Sim
@@ -918,6 +984,267 @@ try {
     Assert-Equal $r.Status 'STOPPED_CLEAN' 'Stop stops Server and cleans stale metadata'
     Assert-True ($null -eq $script:Sim.Server) 'Server stopped in stale metadata case'
     Assert-True (-not (Test-Path -LiteralPath $script:Paths.InstanceFile)) 'stale metadata cleaned by Stop'
+
+
+    # 23c. Regression: malformed diagnostics and replacement/orphan relays cannot produce STOPPED_CLEAN.
+    Reset-Sim
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; extraOpenCode = @(); listeners = @(); relayProcesses = @();
+        exactServers = @([pscustomobject]@{ pid = 5000; ppid = 0; uid = 1000; startTicks = '123' })
+    }
+    Assert-ThrowsCode { Get-OCServerSnapshot -Guard $script:Sim.Guard -Paths $script:Paths } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-ThrowsCode { Invoke-SimStatus } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-ThrowsCode { Invoke-SimStop } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; exactServers = @(); extraOpenCode = @(); listeners = @()
+    }
+    Assert-ThrowsCode { Get-OCServerSnapshot -Guard $script:Sim.Guard -Paths $script:Paths } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; extraOpenCode = @(); relayProcesses = @();
+        exactServers = @([pscustomobject]@{ pid = 5000; ppid = 0; uid = 1000; startTicks = '123'; descendants = @() });
+        listeners = @([pscustomobject]@{ address = '127.0.0.1'; port = 4096; pid = 5000 })
+    }
+    Assert-ThrowsCode { Get-OCServerSnapshot -Guard $script:Sim.Guard -Paths $script:Paths } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; extraOpenCode = @();
+        exactServers = @([pscustomobject]@{ pid = 5000; ppid = 0; uid = 1000; startTicks = '123'; descendants = @() });
+        listeners = @([pscustomobject]@{ family = 'tcp'; address = '127.0.0.1'; port = 4096; pid = 5000 });
+        relayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1 })
+    }
+    Assert-ThrowsCode { Get-OCServerSnapshot -Guard $script:Sim.Guard -Paths $script:Paths } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; extraOpenCode = @(); relayProcesses = @();
+        exactServers = @([pscustomobject]@{ pid = '5000'; ppid = 0; uid = 1000; startTicks = '123'; descendants = @() });
+        listeners = @()
+    }
+    Assert-ThrowsCode { Get-OCServerSnapshot -Guard $script:Sim.Guard -Paths $script:Paths } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    $script:Sim.InspectOverride = [pscustomobject]@{
+        ok = $true; extraOpenCode = @(); relayProcesses = @();
+        exactServers = @([pscustomobject]@{ pid = 5000; ppid = 0; uid = 1000; startTicks = '123'; descendants = @() });
+        listeners = @([pscustomobject]@{ family = 'tcp'; address = '127.0.0.1'; port = $true; pid = 5000 })
+    }
+    Assert-ThrowsCode { Get-OCServerSnapshot -Guard $script:Sim.Guard -Paths $script:Paths } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    $script:Sim.InspectOverride = $null
+
+    Reset-Sim
+    $script:Sim.Server = New-SimServer -ProcessId 5000
+    Assert-ThrowsCode { Wait-OCServerStopped -Guard $script:Sim.Guard -Paths $script:Paths -ExpectedPid 4999 -TimeoutMs 80 } 'OPENCODE_STOP_SERVER_REPLACED'
+    Assert-ThrowsCode { Wait-OCServerStopped -Guard $script:Sim.Guard -Paths $script:Paths -ExpectedPid 0 -TimeoutMs 80 } 'OPENCODE_STOP_SERVER_REPLACED'
+    $script:Sim.DuplicateServer = $true
+    Assert-ThrowsCode { Wait-OCServerStopped -Guard $script:Sim.Guard -Paths $script:Paths -ExpectedPid 5000 -TimeoutMs 80 } 'OPENCODE_STOP_SERVER_REPLACED'
+    $script:Sim.DuplicateServer = $false
+    Assert-Equal $script:Sim.TerminateCalls 0 'replacement wait does not terminate anything'
+
+    Reset-Sim
+    $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' })
+    Assert-ThrowsCode { Wait-OCServerStopped -Guard $script:Sim.Guard -Paths $script:Paths -ExpectedPid 0 -TimeoutMs 80 } 'OPENCODE_STOP_RELAY_PROCESSES_REMAIN'
+    $st = Invoke-SimStatus
+    Assert-Equal $st.Status 'PARTIAL_ORPHAN_RELAY' 'status detects orphan relay without Server/Proxy'
+    Assert-Equal $st.ExitCode 2 'orphan relay status exit 2'
+    $oldStopServerTimeout = $script:OCStopServerTimeoutMs
+    $script:OCStopServerTimeoutMs = 80
+    try {
+        Assert-ThrowsCode { Invoke-SimStop } 'OPENCODE_STOP_RELAY_PROCESSES_REMAIN'
+    } finally { $script:OCStopServerTimeoutMs = $oldStopServerTimeout }
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'orphan relay stop refusal performs no mutation'
+
+    Reset-Sim
+    $null = Invoke-SimStart
+    $script:Sim.OnProxyStopped = { param() $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' }) }
+    $script:OCStopServerTimeoutMs = 80
+    try {
+        Assert-ThrowsCode { Invoke-SimStop } 'OPENCODE_STOP_RELAY_PROCESSES_REMAIN'
+    } finally { $script:OCStopServerTimeoutMs = 300 }
+    $script:Sim.OnProxyStopped = $null
+
+    Reset-Sim
+    Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
+    Assert-ThrowsCode { Wait-OCProxyFullyStopped -Paths $script:Paths -Guard $script:Sim.Guard -TimeoutMs 60 } 'OPENCODE_STOP_PROXY_STATE_UNKNOWN'
+
+    # 23d. Regression: metadata cleanup is serialized and re-checks instanceId; atomic publish preserves old state on ACL failure.
+    Reset-Sim
+    $rOld = Invoke-SimStart
+    $oldInstanceA = [string]($rOld.InstanceId)
+    Add-SimManagedProxy -ProxyId 7001 -ServerPid 5000 -InstanceId ('c' * 64)
+    $metaBHash = Get-OCFileSha256 -Path $script:Paths.InstanceFile
+    $snapB = Get-OCProxySnapshot -Paths $script:Paths -Guard $script:Sim.Guard
+    $stopBPath = Send-OCProxyStopRequest -Paths $script:Paths -Snapshot $snapB
+    $stopBHash = Get-OCFileSha256 -Path $stopBPath
+    $waitOld = Wait-OCSupervisedProxy -Paths $script:Paths -Transition $rOld
+    Assert-Equal $waitOld.Status 'PROXY_EXITED_CLEAN' 'old supervisor exits cleanly'
+    Assert-True (Test-Path -LiteralPath $script:Paths.InstanceFile) 'old supervisor does not delete new instance metadata'
+    Assert-Equal (Get-OCFileSha256 -Path $script:Paths.InstanceFile) $metaBHash 'new instance metadata bytes unchanged'
+    Assert-True (Test-Path -LiteralPath $stopBPath) 'old supervisor does not delete new instance stop request'
+    Assert-Equal (Get-OCFileSha256 -Path $stopBPath) $stopBHash 'new instance stop request bytes unchanged'
+    Assert-True (-not $script:Sim.LockBusy) 'cleanup lock released'
+    Assert-True ($oldInstanceA -cne [string]($snapB.Metadata.InstanceId)) 'test used distinct instances'
+
+    Reset-Sim
+    $rBusy = Invoke-SimStart
+    $script:Sim.LockBusy = $true
+    $busyWait = Wait-OCSupervisedProxy -Paths $script:Paths -Transition $rBusy
+    Assert-Equal $busyWait.Status 'PROXY_EXITED_CLEAN' 'supervisor wait still returns when cleanup busy'
+    Assert-True (Test-Path -LiteralPath $script:Paths.InstanceFile) 'cleanup skipped while transition mutex is busy'
+    $script:Sim.LockBusy = $false
+    $cleanupWait = Wait-OCSupervisedProxy -Paths $script:Paths -Transition $rBusy
+    Assert-Equal $cleanupWait.Status 'PROXY_EXITED_CLEAN' 'supervisor wait cleanup retry succeeds'
+    Assert-True (-not (Test-Path -LiteralPath $script:Paths.InstanceFile)) 'own stale metadata removed after lock release'
+
+    Reset-Sim
+    Initialize-OCPilotState -Paths $script:Paths
+    $atomicPath = Join-Path $script:Paths.StateRoot 'atomic-state.txt'
+    Write-OCPrivateTextFileAtomic -Path $atomicPath -Label 'atomic' -Text 'old-value'
+    Write-OCPrivateTextFileAtomic -Path $atomicPath -Label 'atomic' -Text 'new-value'
+    Assert-Equal ([IO.File]::ReadAllText($atomicPath)) 'new-value' 'atomic publish updates content'
+    $temps = @(Get-ChildItem -LiteralPath $script:Paths.StateRoot -Filter 'atomic-state.txt.tmp-*' -Force)
+    Assert-Equal $temps.Count 0 'atomic publish leaves no temp files'
+    $script:Sim.AclFailLabel = 'atomic'
+    Assert-ThrowsCode { Write-OCPrivateTextFileAtomic -Path $atomicPath -Label 'atomic' -Text 'must-not-replace' } 'OPENCODE_ACL_TEST_FAILURE'
+    Assert-Equal ([IO.File]::ReadAllText($atomicPath)) 'new-value' 'ACL failure preserves existing target atomically'
+    $script:Sim.AclFailLabel = ''
+
+    # 23e. Regression: direct probe requires negative unauthenticated check and supported OpenCode version.
+    Reset-Sim
+    $script:Sim.Server = New-SimServer
+    $script:Sim.Probe.UnauthFail = $true
+    Assert-ThrowsCode { Invoke-OCServerDirectProbe -Guard $script:Sim.Guard -Paths $script:Paths -Password $script:Sim.Password -ExpectedPid 5000 } 'OPENCODE_SERVER_UNAUTHENTICATED_CHECK_FAILED'
+    $script:Sim.Probe.UnauthFail = $false
+    $directProbe = Invoke-OCServerDirectProbe -Guard $script:Sim.Guard -Paths $script:Paths -Password $script:Sim.Password -ExpectedPid 5000
+    Assert-Equal $directProbe.Info.Version '2.5.1' 'supported direct probe version accepted'
+    $script:Sim.Probe.Version = '99.99.99'
+    Assert-ThrowsCode { Invoke-OCServerDirectProbe -Guard $script:Sim.Guard -Paths $script:Paths -Password $script:Sim.Password -ExpectedPid 5000 } 'OPENCODE_SERVER_VERSION_UNSUPPORTED'
+    Assert-ThrowsCode { Assert-OCServerInfoObject -Object ([pscustomobject]@{ version = '99.99.99'; pid = 5000 }) -ExpectedPid 5000 } 'OPENCODE_SERVER_VERSION_UNSUPPORTED'
+    $script:Sim.Probe.Version = '2.5.1'
+    Reset-Sim
+    $null = Invoke-SimStart
+    $script:Sim.ProxyInfoVersion = '99.99.99'
+    $st = Invoke-SimStatus
+    Assert-Equal $st.Status 'PARTIAL_UNHEALTHY' 'unsupported version from HTTPS endpoint is not PASS'
+    $script:Sim.ProxyInfoVersion = '2.5.1'
+    Reset-Sim
+    $null = Invoke-SimStart
+    $script:Sim.Probe.UnauthFail = $true
+    Assert-ThrowsCode { Invoke-SimStop } 'OPENCODE_STOP_ACTIVE_CHECK_UNKNOWN'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 1 'unauth probe failure does not stop Proxy'
+    Assert-True ($null -ne $script:Sim.Server) 'unauth probe failure does not stop Server'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'unauth probe failure writes no stop request'
+    Assert-Equal $script:Sim.TerminateCalls 0 'unauth probe failure sends no SIGTERM'
+    $script:Sim.Probe.UnauthFail = $false
+
+    # 23f. Regression: existing ACL drift is fail-closed and never repaired in place; TLS files preserved.
+    Reset-Sim
+    Initialize-OCPilotState -Paths $script:Paths
+    $setBefore = [int]($script:Sim.AclSetCount)
+    $script:Sim.AclFailLabel = 'state-root'
+    Assert-ThrowsCode { Initialize-OCPrivateDirectory -Path $script:Paths.StateRoot -Label 'state-root' } 'OPENCODE_ACL_TEST_FAILURE'
+    Assert-Equal $script:Sim.AclSetCount $setBefore 'existing directory ACL drift is not repaired'
+    $script:Sim.AclFailLabel = ''
+    Write-OCDpapiFile -Path $script:Paths.AuthSecretFile -PlainText ('D' * 43)
+    $dpapiBefore = Get-OCFileSha256 -Path $script:Paths.AuthSecretFile
+    $script:Sim.AclFailLabel = 'windows-auth-dpapi'
+    Assert-ThrowsCode { Get-OCWindowsAuthSecret -Paths $script:Paths -CreateIfMissing $true } 'OPENCODE_ACL_TEST_FAILURE'
+    Assert-Equal (Get-OCFileSha256 -Path $script:Paths.AuthSecretFile) $dpapiBefore 'existing DPAPI bytes preserved on ACL drift'
+    $script:Sim.AclFailLabel = ''
+
+    Reset-Sim
+    Initialize-OCPilotState -Paths $script:Paths
+    Initialize-OCPrivateDirectory -Path $script:Paths.TLSRoot -Label 'tls-root'
+    foreach ($pair in @(@('ca.crt', 'TEST-EXISTING-CA'), @('server.crt', 'TEST-EXISTING-CERT'), @('server.key', 'TEST-EXISTING-KEY'))) {
+        [IO.File]::WriteAllText((Join-Path $script:Paths.TLSRoot $pair[0]), $pair[1], (New-Object Text.UTF8Encoding($false)))
+    }
+    $fakeTlsProxy = New-FakeTLSProxyScript -Paths $script:Paths
+    $caBefore = Get-OCFileSha256 -Path (Join-Path $script:Paths.TLSRoot 'ca.crt')
+    $script:Sim.AclSetCount = 0; $script:Sim.AclSetLabels = @()
+    $script:Sim.AclFailLabel = 'tls-ca'
+    $global:LASTEXITCODE = 0
+    Assert-ThrowsCode { & $script:RealEnsureOCPilotTLS -Paths $script:Paths -ProxyExe $fakeTlsProxy } 'OPENCODE_ACL_TEST_FAILURE'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $script:Paths.StateRoot 'fake-tls-invoked.marker'))) 'TLS ACL drift fails before invoking init'
+    Assert-Equal (Get-OCFileSha256 -Path (Join-Path $script:Paths.TLSRoot 'ca.crt')) $caBefore 'existing TLS bytes preserved on ACL drift'
+    Assert-Equal $script:Sim.AclSetCount 0 'existing TLS ACL is never rewritten'
+    $script:Sim.AclFailLabel = ''
+
+    Reset-Sim
+    Initialize-OCPilotState -Paths $script:Paths
+    Initialize-OCPrivateDirectory -Path $script:Paths.TLSRoot -Label 'tls-root'
+    [IO.File]::WriteAllText((Join-Path $script:Paths.TLSRoot 'ca.crt'), 'TEST-EXISTING-CA', (New-Object Text.UTF8Encoding($false)))
+    $fakeTlsProxy = New-FakeTLSProxyScript -Paths $script:Paths
+    $script:Sim.AclSetCount = 0; $script:Sim.AclSetLabels = @()
+    $global:LASTEXITCODE = 0
+    $tlsResult = & $script:RealEnsureOCPilotTLS -Paths $script:Paths -ProxyExe $fakeTlsProxy
+    Assert-True ([bool]$tlsResult.Trusted) 'TLS init returns trusted metadata'
+    Assert-True (Test-Path -LiteralPath (Join-Path $script:Paths.StateRoot 'fake-tls-invoked.marker')) 'TLS init invoked for missing files'
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $script:Paths.TLSRoot 'ca.crt'))) 'TEST-EXISTING-CA' 'existing TLS file untouched'
+    Assert-Equal (($script:Sim.AclSetLabels) -join ',') 'tls-server-cert,tls-server-key' 'ACL applied only to newly created TLS files'
+    Assert-Equal $script:Sim.AclSetCount 2 'exactly two new TLS files received ACL setup'
+
+    # 23g. Regression: listener inspection distinguishes empty results from real CIM errors.
+    Reset-Sim
+    $script:Sim.RawListenerRows = @()
+    $rows = @(& $script:RealGetOCListenerPort -Port 14096)
+    Assert-Equal $rows.Count 0 'empty listener result is not an inspection error'
+    $script:Sim.RawListenerRows = @(
+        [pscustomobject]@{ LocalAddress = '127.0.0.1'; LocalPort = 14096; State = 'Listen'; OwningProcess = 7000 },
+        [pscustomobject]@{ LocalAddress = '127.0.0.1'; LocalPort = 4096; State = 'Listen'; OwningProcess = 5000 },
+        [pscustomobject]@{ LocalAddress = '127.0.0.1'; LocalPort = 14096; State = 2; OwningProcess = 7001 },
+        [pscustomobject]@{ LocalAddress = '127.0.0.1'; LocalPort = 14096; State = 'Established'; OwningProcess = 7002 }
+    )
+    $rows = @(& $script:RealGetOCListenerPort -Port 14096)
+    Assert-Equal $rows.Count 2 'only matching listening rows returned'
+    Assert-Equal $rows[0].OwningProcess 7000 'string Listen row preserved'
+    Assert-Equal $rows[1].OwningProcess 7001 'numeric Listen state accepted'
+    $script:Sim.RawListenerError = $true
+    Assert-ThrowsCode { & $script:RealGetOCListenerPort -Port 14096 } 'OPENCODE_LISTENER_INSPECTION_FAILED'
+    $script:Sim.RawListenerError = $false
+
+    # 23h. Regression: Recover requires idle check and owner confirmation before replacing an unhealthy Proxy.
+    Reset-Sim
+    $null = Invoke-SimStart
+    $serverPidProtected = [int]($script:Sim.Server.Pid)
+    $proxyPidProtected = [int]($script:Sim.ProxyProcesses[0].Pid)
+    $script:Sim.HttpMode = 'html200'
+    $script:Sim.Probe.Active = 1
+    Assert-ThrowsCode { Invoke-SimRecover } 'OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'active work blocks Proxy replacement before stop'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 1 'active work leaves old Proxy running'
+    Assert-Equal ([int]($script:Sim.ProxyProcesses[0].Pid)) $proxyPidProtected 'old Proxy PID unchanged'
+    Assert-Equal ([int]($script:Sim.Server.Pid)) $serverPidProtected 'active work leaves Server untouched'
+    Assert-Equal $script:Sim.ConfirmationCount 0 'active work blocks before confirmation'
+    Assert-Equal $script:Sim.TerminateCalls 0 'active replacement check never terminates Server'
+
+    $script:Sim.Probe.Active = 0
+    $script:Sim.Descendants = @([pscustomobject]@{ pid = 6000; ppid = 5000; comm = 'bash' })
+    Assert-ThrowsCode { Invoke-SimRecover } 'OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'server child blocks Proxy replacement'
+    $script:Sim.Descendants = @()
+
+    $script:Sim.ConfirmationYes = $false
+    Assert-ThrowsCode { Invoke-SimRecover } 'OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED'
+    Assert-Equal $script:Sim.ConfirmationCount 1 'owner confirmation requested after idle check'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'declined confirmation stops nothing'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 1 'declined confirmation leaves Proxy'
+    Assert-Equal ([int]($script:Sim.ProxyProcesses[0].Pid)) $proxyPidProtected 'declined confirmation preserves Proxy PID'
+
+    $script:Sim.ConfirmationYes = $true
+    $script:Sim.OnConfirm = { param() $script:Sim.HttpMode = 'ok' }
+    $rRecConf = Invoke-SimRecover
+    Assert-True $rRecConf.WaitRequired 'confirmed unhealthy Proxy replacement starts new Proxy'
+    Assert-Equal $rRecConf.Status 'RUNNING_HEALTHY' 'confirmed replacement healthy'
+    Assert-Equal $script:Sim.ConfirmationCount 2 'replacement owner confirmation recorded'
+    Assert-Equal @($script:Sim.StopRequests).Count 1 'old Proxy gracefully stopped once'
+    Assert-Equal ([int]($script:Sim.StopRequests[0].pid)) $proxyPidProtected 'old Proxy stop bound to exact PID'
+    Assert-Equal ([int]($script:Sim.Server.Pid)) $serverPidProtected 'replacement preserves healthy Server PID'
+    Assert-Equal $script:Sim.TerminateCalls 0 'replacement does not stop Server'
+    Assert-Equal $script:Sim.StartCalls 1 'replacement does not start another Server'
+
+    Reset-Sim
+    $script:Sim.Server = New-SimServer
+    Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
+    $script:Sim.Server = $null
+    $script:Sim.ConfirmationYes = $false
+    Assert-ThrowsCode { Invoke-SimRecover } 'OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 1 'absent-Server replacement decline preserves Proxy'
+    Assert-Equal $script:Sim.StartCalls 0 'absent-Server replacement decline starts no Server'
+    Assert-Equal @($script:Sim.StopRequests).Count 0 'absent-Server replacement decline writes no stop request'
 
     # 23b. Foreground supervisor WaitForExit cleanup runs outside mutex and removes only its lifecycle files.
     Reset-Sim

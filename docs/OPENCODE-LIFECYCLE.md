@@ -25,7 +25,8 @@
 
 ## Lifecycle mutex and concurrent operations
 
-A local mutex `Local\FortisOpenCode.Lifecycle` serializes only state transitions (`Start` transition, `Stop`, `Recover`, stale cleanup). `Start`/`Recover` release it **before** `WaitForExit` of the foreground proxy supervisor. `Status` does not acquire the mutex and works while another transition holds it. Concurrent transitions fail closed with `OPENCODE_LIFECYCLE_BUSY`; no second component is launched.
+A local mutex `Local\FortisOpenCode.Lifecycle` serializes only state transitions (`Start` transition, `Stop`, `Recover`, stale cleanup) and the final instance-metadata cleanup performed after `WaitForExit`. `Start`/`Recover` release it **before** `WaitForExit` of the foreground proxy supervisor. `Status` does not acquire the mutex and works while another transition holds it. Concurrent transitions fail closed with `OPENCODE_LIFECYCLE_BUSY`; no second component is launched.
+Supervisor cleanup takes the mutex, re-reads `proxy-instance.json`, and removes files only if `instanceId` still matches its own exited instance; an old supervisor cannot delete newer instance metadata. State publication (`Write-OCPrivateTextFileAtomic`) uses an atomic same-directory replacement after checking the existing object's protection, never delete-then-move; failed ACL checks leave the old file untouched.
 
 ## Per-instance proxy stop protocol
 
@@ -48,33 +49,35 @@ No automatic kill/runtime change occurs in step 1–2.
 
 - **OpenCode Server password:** interactive owner input only (`Read-Host -AsSecureString`), never persisted to disk, never placed in command line/logs, passed only over stdin to fixed container helpers or Go config stdin. No DPAPI/plaintext OpenCode password store is added.
 - **Windows Basic password:** existing CurrentUser DPAPI file `%LOCALAPPDATA%\Fortis\OpenCodeProxyPilot\windows-auth.dpapi` (entropy `FortisOpenCodeProxyPilot.v1`) is validated and reused across normal Start/Recover; a new secret is generated/sealed only when file is absent. Invalid/ACL/reparse failure is fail-closed; file is never overwritten/deleted automatically.
-- TLS CA/server/key, OpenCode config/DB/XDG state, and other user files are preserved. No automatic CA trust store import/removal.
-- `Status` never starts an OpenCode Server or CLI (`opencode api`/`service`); only fixed verified HTTP endpoints is used.
+- TLS CA/server/key, OpenCode config/DB/XDG state, and other user files are preserved. Existing private directories/files are verified against expected owner/SYSTEM protected ACL and fail closed if drifted; ACLs are applied only when creating new objects (missing state subdirectories, newly created TLS/DPAPI/metadata/temp files). Existing DPAPI/TLS files are never re-ACLed or rewritten by normal Start/Recover. No automatic CA trust store import/removal.
+- `Status` never starts an OpenCode Server or CLI (`opencode api`/`service`); only fixed verified HTTP endpoints are used.
 
 ## Endpoint and active-work verification
 
 `Status`/`Stop`/`Start` use fixed HTTPS loopback proxy endpoints (`https://127.0.0.1:14096`) after verifying exact proxy process/listener/TLS CA and CurrentUser trust:
 
 - unauthenticated `/api/info` must return proxy `401` Basic challenge with expected realm; secret is never sent to an unverified listener;
-- authenticated `/api/info` must return HTTP 200 JSON object with valid semver `version` and exact `pid` matching the verified container Server process;
+- authenticated `/api/info` must return HTTP 200 JSON object with supported exact OpenCode contract version `2.5.1` and exact `pid` matching the verified container Server process; arbitrary semver strings (for example `99.99.99`) are rejected with `OPENCODE_SERVER_VERSION_UNSUPPORTED`;
+- direct container probe independently sends an **unauthenticated** `/api/info` request first and requires `401` with OpenCode `UnauthorizedError` JSON before using the OpenCode password; an auth-bypass `200`/non-401/HTML response fails closed (`OPENCODE_SERVER_UNAUTHENTICATED_CHECK_FAILED`); this check is independent of the Windows proxy Basic auth;
 - HTML `200`/SPA fallback, invalid JSON, wrong PID/version, upstream 401 vs proxy 401 and 502 are distinct failures, never PASS;
-- active summaries use `/api/session/active` (`data` map), `/api/shell` (`data` array of running commands), `/api/permission/request` and `/api/form` (`data` arrays); each shape is strictly validated.
+- active summaries use `/api/session/active` (`data` map), `/api/shell` (`data` array of running commands), `/api/permission/request` and `/api/form` (`data` arrays); each shape is strictly validated. Missing or damaged inspect diagnostics, including `descendants`, `listeners`, `relayProcesses`, `exactServers` fields, are reported as `OPENCODE_CONTAINER_INSPECT_INVALID`/UNKNOWN, never silently converted to empty arrays.
 
 `Stop`:
 1. Prompts for OpenCode password once when Server is present and checks authenticated direct container probe (`/api/info`, `/api/session/active`, `/api/shell`, `/api/permission/request`, `/api/form`) plus exact Server descendants. Active/unknown/API-unavailable refuses before any mutation.
 2. Gracefully signals exact verified proxy instance via per-instance stop request and waits (no force kill on timeout).
-3. **After proxy listener is closed**, refreshes exact Server PID/start ticks and repeats authenticated direct probe. If API is unavailable, auth fails, shape is invalid, or active work is present, Server is left running and operation reports fail-closed partial state. Only after proven idle sends SIGTERM to exact Server PID/start ticks via fixed helper and waits for process/listener completion (no SIGKILL).
+3. **After proxy listener is closed**, refreshes exact Server PID/start ticks and repeats authenticated direct probe. If API is unavailable, auth fails, shape is invalid, active work appears, or identity changed, Server is left running and operation reports fail-closed partial state. Only after proven idle sends SIGTERM to exact Server PID/start ticks via fixed helper.
+4. Final confirmation before returning `STOPPED_CLEAN`: no Server (a different PID is `OPENCODE_STOP_SERVER_REPLACED`, not success), no Proxy process/listener/metadata, no matching listeners and no remaining fixed relay processes (`OPENCODE_STOP_RELAY_PROCESSES_REMAIN` after bounded wait). No SIGKILL.
 
 Known limits: `/api/session/active` reports only agent runs inside the current Server process; detached/reparented processes, PTY/persistent-terminal, experimental automation/video jobs and queued UI state may not be fully covered. Exact Server children are checked, unexpected OpenCode processes/listeners are conflicts, but fully detached processes cannot be proven absent; owner must not start new OpenCode tasks while Stop runs (small post-recheck→SIGTERM race remains, minimized by direct recheck after proxy closure).
 
 ## Recover behavior
 
-- Healthy Server + absent Proxy: verifies Server via authenticated direct probe, starts missing Proxy only, keeps Server/PIDs/active work untouched.
-- Absent Server + exact managed Proxy: gracefully stops exact Proxy, starts Server, waits authenticated ready, starts new Proxy; preserves config/DPAPI/TLS.
-- Stale container pin or unhealthy exact Proxy with healthy Server: verifies Server, gracefully stops old managed Proxy, starts new pinned Proxy; Server untouched.
+- Healthy Server + absent Proxy: verifies Server via authenticated direct probe, starts missing Proxy only, keeps Server/PIDs/active work untouched; no Proxy stop and no replacement confirmation are required.
+- Absent Server + exact managed Proxy: requires owner confirmation (`OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED` if declined), gracefully stops exact Proxy, starts Server, waits authenticated ready, starts new Proxy; preserves config/DPAPI/TLS.
+- Stale container pin or unhealthy exact managed Proxy (including no-listener) with healthy Server: prompts for OpenCode password, verifies Server identity/health, requires idle active check (`/api/session/active`, `/api/shell`, `/api/permission/request`, `/api/form`, zero Server descendants) and explicit owner confirmation (`YES`) **before** stopping the old Proxy; re-checks idle/identity immediately before replacement. Active work or unknown API blocks replacement (`OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK` / `OPENCODE_RECOVER_PROXY_REPLACE_UNKNOWN`) without touching the old Proxy or Server.
 - Supervisor absent with healthy Proxy: reports `PARTIAL_RUNNING_SUPERVISOR_ABSENT` diagnostics without forced stop; Stop still works.
 - Duplicate/unknown listeners/processes, legacy/unmanaged proxy, PID-reuse metadata mismatch, invalid metadata, active/unknown server state: fail closed diagnostics only; no forced termination.
-- Container stopped (Guard `-AllowStopped` policy verified): Stop/Recover may stop exact managed Proxy to known stopped state; lifecycle never starts container.
+- Container stopped (Guard `-AllowStopped` policy verified): Recover requires owner confirmation before stopping an exact managed Proxy to known stopped state; lifecycle never starts container.
 - Valid stale lifecycle metadata without process/listener may be removed only inside private lifecycle dir after ACL/reparse/schema verification; config/DPAPI/TLS/secrets/DB remain.
 
 ## Registration and profiles
@@ -102,4 +105,4 @@ Existing Script Catalog **Профили** can group `OpenCode-Start` with other
 - PS5.1 parser check (Windows PowerShell 5.1):
   `[System.Management.Automation.Language.Parser]::ParseFile(...)` for core and four wrappers; no PS7-only syntax.
 
-Synthetic coverage includes clean Start/Status/Stop, repeated Start/Stop, concurrent busy and mutex release before WaitForExit, supervisor interruption, legacy detection/manual transition, per-instance stop-bound request and stale metadata/PID reuse, missing Proxy recovery with healthy Server, active recheck before/after Proxy close, API auth/HTML/JSON/PID/shape failures, orphan relay/duplicate/conflict refusal, proxy/server timeouts without SIGKILL, container-stopped policy-verified handling, secret canaries and data/DPAPI/TLS preservation, no container/Docker/Gateway/Repo1/Repo2/Qwen mutations. Windows live acceptance, TLS trust store, DPAPI/ACL and Script Center registration remain owner-controlled separate steps.
+Synthetic coverage includes clean Start/Status/Stop, repeated Start/Stop, concurrent busy and mutex release before WaitForExit, supervisor interruption, legacy detection/manual transition, per-instance stop-bound request and stale metadata/PID reuse, serialized cleanup with instanceId re-check, atomic state publication and ACL-failure preservation, existing directory/DPAPI/TLS ACL drift fail-closed without in-place repair, missing Proxy recovery with healthy Server (no confirmation, no Server stop), active recheck before/after Proxy close, malformed diagnostics/descendants/listener fields treated as UNKNOWN, Server replacement and remaining relay failure confirmation, negative unauthenticated direct probe and unsupported-version rejection, listener CIM empty-vs-error behavior, Recover active-work/confirmation gate before unhealthy Proxy replacement, API auth/HTML/JSON/PID/shape failures, orphan relay/duplicate/conflict refusal, proxy/server timeouts without SIGKILL, container-stopped policy-verified handling, secret canaries and data/DPAPI/TLS preservation, no container/Docker/Gateway/Repo1/Repo2/Qwen mutations. Windows live acceptance, PS5.1 CIM/Get-CimInstance behavior, TLS trust store, DPAPI/ACL and Script Center registration remain owner-controlled separate steps.

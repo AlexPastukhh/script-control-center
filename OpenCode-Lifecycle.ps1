@@ -35,6 +35,7 @@ $script:OCListenPort = 14096
 $script:OCServerPort = 4096
 $script:OCMutexName = 'Local\FortisOpenCode.Lifecycle'
 $script:OCAuthRealm = 'Fortis OpenCode Proxy'
+$script:OCSupportedServerVersion = '2.5.1'
 $script:OCProductionFiles = @(
     'main.go', 'config.go', 'auth.go', 'tls.go', 'transport.go',
     'listener.go', 'proxy.go', 'lifecycle.go'
@@ -53,7 +54,7 @@ $script:OCSourceHashes = @{
     'proxy.go'               = '1ae8ce3c8609f4f39517e7abfe40de0c57be572a7ee91fa4618f1d25a888909c'
     'lifecycle.go'           = '02bbbcdbc7260c1f8db38deb007df70ed97dc66f1d01fd09b8029b6228352c95'
     'helpers/inspect.js'     = 'c887c0675f3cfcea78e57928d8eab5a75fe2703876b354fd1f391306cbfd33a2'
-    'helpers/probe.js'       = 'c5a79618e3bcbdd281910f387a93a42daac643c34a24431b35f5e316c6445300'
+    'helpers/probe.js'       = '7afb67796bd81c29b04dc0f18063b27ff78d85639c535bf96320692c40100d5e'
     'helpers/start.js'       = '68f89c07ea0f8f95b28d7ce018fe5f2901253b1a2bc4401433481a357bb47a6f'
     'helpers/terminate.js'   = 'd9acfb04667c549e59451c3130e3a691d73745cf9ead2a00a6430c7f128f6557'
 }
@@ -280,17 +281,24 @@ function Assert-OCPrivateAcl {
 function Initialize-OCPrivateDirectory {
     param([string]$Path, [string]$Label)
     Assert-OCNoReparsePointPath -Path $Path -Label $Label
-    if (-not (Test-Path -LiteralPath $Path)) {
+    $existed = Test-Path -LiteralPath $Path
+    if (-not $existed) {
         $null = New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop
+        Assert-OCNoReparsePointPath -Path $Path -Label $Label
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer) { throw ('OPENCODE_STATE_PATH_NOT_DIRECTORY=' + $Label) }
+        Set-OCPrivateAcl -Path $Path -Label $Label -Directory $true
+        Assert-OCPrivateAcl -Path $Path -Label $Label
+        return
     }
-    Assert-OCNoReparsePointPath -Path $Path -Label $Label
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if (-not $item.PSIsContainer) { throw ('OPENCODE_STATE_PATH_NOT_DIRECTORY=' + $Label) }
-    Set-OCPrivateAcl -Path $Path -Label $Label -Directory $true
+    # Existing state objects must already satisfy the expected protection.
+    # Never repair an unexpected ACL in place: fail closed for owner review.
     Assert-OCPrivateAcl -Path $Path -Label $Label
 }
 
-function Protect-OCPrivateFile {
+function Set-OCNewPrivateFileAcl {
     param([string]$Path, [string]$Label)
     Assert-OCNoReparsePointPath -Path $Path -Label $Label
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -300,6 +308,28 @@ function Protect-OCPrivateFile {
     if ($item.PSIsContainer) { throw ('OPENCODE_EXPECTED_FILE=' + $Label) }
     Set-OCPrivateAcl -Path $Path -Label $Label -Directory $false
     Assert-OCPrivateAcl -Path $Path -Label $Label
+}
+
+function Protect-OCPrivateFile {
+    param([string]$Path, [string]$Label)
+    # Existing objects are verified, never re-ACLed in place.
+    Assert-OCPrivateFile -Path $Path -Label $Label
+}
+
+function Initialize-OCAtomicFileHelper {
+    if ('FortisOpenCodeAtomicFile' -as [type]) { return }
+    try {
+        Add-Type -TypeDefinition @'
+using System.IO;
+public static class FortisOpenCodeAtomicFile {
+    public static void Replace(string source, string destination) {
+        File.Replace(source, destination, null);
+    }
+}
+'@ -ErrorAction Stop
+    } catch {
+        throw 'OPENCODE_ATOMIC_FILE_HELPER_FAILED'
+    }
 }
 
 function Assert-OCPrivateFile {
@@ -330,19 +360,20 @@ function Write-OCPrivateTextFileAtomic {
     Assert-OCNoReparsePointPath -Path $Path -Label $Label
     $parent = [IO.Path]::GetDirectoryName($Path)
     if ([string]::IsNullOrWhiteSpace($parent)) { throw ('OPENCODE_PATH_INVALID=' + $Label) }
+    $targetExisted = Test-Path -LiteralPath $Path
+    if ($targetExisted) { Assert-OCPrivateFile -Path $Path -Label $Label }
     $temp = $Path + '.tmp-' + [Guid]::NewGuid().ToString('N')
     try {
         $utf8 = New-Object System.Text.UTF8Encoding($false)
         [IO.File]::WriteAllText($temp, $Text, $utf8)
-        Protect-OCPrivateFile -Path $temp -Label ($Label + '-tmp')
-        if (Test-Path -LiteralPath $Path) {
-            Assert-OCNoReparsePointPath -Path $Path -Label $Label
-            $old = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-            if ($old.PSIsContainer) { throw ('OPENCODE_EXPECTED_FILE=' + $Label) }
-            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        Set-OCNewPrivateFileAcl -Path $temp -Label ($Label + '-tmp')
+        if ($targetExisted) {
+            Initialize-OCAtomicFileHelper
+            [FortisOpenCodeAtomicFile]::Replace($temp, $Path)
+        } else {
+            [IO.File]::Move($temp, $Path)
         }
-        Move-Item -LiteralPath $temp -Destination $Path -Force -ErrorAction Stop
-        Protect-OCPrivateFile -Path $Path -Label $Label
+        Assert-OCPrivateFile -Path $Path -Label $Label
     } finally {
         if (Test-Path -LiteralPath $temp) {
             try { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue } catch { }
@@ -383,6 +414,17 @@ function Read-OCPlainSecret {
         throw 'OPENCODE_PASSWORD_INVALID'
     }
     return $plain
+}
+
+function Read-OCConfirmation {
+    param([string]$Prompt)
+    if (-not [Environment]::UserInteractive) { throw 'OPENCODE_CONFIRMATION_UNAVAILABLE' }
+    try {
+        $answer = Read-Host -Prompt $Prompt
+    } catch {
+        throw 'OPENCODE_CONFIRMATION_UNAVAILABLE'
+    }
+    return ([string]$answer -ceq 'YES')
 }
 
 function Initialize-OCSecurityAssembly {
@@ -555,13 +597,13 @@ function Build-OCProxyBinary {
         if ($buildExit -ne 0 -or -not (Test-Path -LiteralPath $Paths.ProxyBuildTemp -PathType Leaf)) {
             throw 'OPENCODE_PROXY_GO_BUILD_FAILED'
         }
-        Protect-OCPrivateFile -Path $Paths.ProxyBuildTemp -Label 'proxy-exe-build-temp'
+        Set-OCNewPrivateFileAcl -Path $Paths.ProxyBuildTemp -Label 'proxy-exe-build-temp'
         if (Test-Path -LiteralPath $Paths.ProxyExe) {
             Assert-OCPrivateFile -Path $Paths.ProxyExe -Label 'proxy-exe-old'
             Remove-Item -LiteralPath $Paths.ProxyExe -Force -ErrorAction Stop
         }
         Move-Item -LiteralPath $Paths.ProxyBuildTemp -Destination $Paths.ProxyExe -Force -ErrorAction Stop
-        Protect-OCPrivateFile -Path $Paths.ProxyExe -Label 'proxy-exe'
+        Assert-OCPrivateFile -Path $Paths.ProxyExe -Label 'proxy-exe'
         return $Paths.ProxyExe
     } finally {
         foreach ($name in $names) {
@@ -616,8 +658,14 @@ function Ensure-OCPilotTLS {
     $ca = Join-Path $Paths.TLSRoot 'ca.crt'
     $cert = Join-Path $Paths.TLSRoot 'server.crt'
     $key = Join-Path $Paths.TLSRoot 'server.key'
-    foreach ($pair in @(@($ca, 'tls-ca'), @($cert, 'tls-server-cert'), @($key, 'tls-server-key'))) {
-        if (Test-Path -LiteralPath $pair[0]) { Protect-OCPrivateFile -Path $pair[0] -Label $pair[1] }
+    $tlsPairs = @(@($ca, 'tls-ca'), @($cert, 'tls-server-cert'), @($key, 'tls-server-key'))
+    $existing = @{}
+    foreach ($pair in $tlsPairs) {
+        $existing[[string]$pair[0]] = (Test-Path -LiteralPath $pair[0])
+        if ($existing[[string]$pair[0]]) {
+            # Existing TLS objects are validated as-is; never repair ACL in place.
+            Assert-OCPrivateFile -Path $pair[0] -Label $pair[1]
+        }
     }
     $output = @(& $ProxyExe --init-tls $Paths.TLSRoot 2>&1)
     if ($LASTEXITCODE -ne 0) { throw 'OPENCODE_PROXY_TLS_INIT_FAILED' }
@@ -632,9 +680,14 @@ function Ensure-OCPilotTLS {
         -not $values.ContainsKey('TLS_CA_THUMBPRINT') -or $values['TLS_CA_THUMBPRINT'] -cnotmatch '^[0-9A-F]{40}$') {
         throw 'OPENCODE_PROXY_TLS_FINGERPRINT_INVALID'
     }
-    foreach ($pair in @(@($ca, 'tls-ca'), @($cert, 'tls-server-cert'), @($key, 'tls-server-key'))) {
+    foreach ($pair in $tlsPairs) {
         if (-not (Test-Path -LiteralPath $pair[0] -PathType Leaf)) { throw 'OPENCODE_PROXY_TLS_FILES_MISSING' }
-        Protect-OCPrivateFile -Path $pair[0] -Label $pair[1]
+        if ($existing[[string]$pair[0]]) {
+            Assert-OCPrivateFile -Path $pair[0] -Label $pair[1]
+        } else {
+            # ACL is applied only to files created by this operation.
+            Set-OCNewPrivateFileAcl -Path $pair[0] -Label $pair[1]
+        }
     }
     $trusted = Test-OCPilotCATrusted -Thumbprint ([string]$values['TLS_CA_THUMBPRINT'])
     if (-not $trusted) { throw 'OPENCODE_PROXY_TLS_CA_NOT_TRUSTED' }
@@ -894,19 +947,37 @@ function Get-OCProxyProcesses {
     return @($result)
 }
 
-function Get-OCListenerPort {
-    param([int]$Port)
+function Get-OCNetTcpConnectionRows {
     try {
-        $connections = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)
+        # Enumerate the CIM class without a server-side no-match query: an absent
+        # listener is a normal empty array, while a real CIM failure is an error.
+        return @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' -ErrorAction Stop)
     } catch {
         throw 'OPENCODE_LISTENER_INSPECTION_FAILED'
     }
+}
+
+function Get-OCListenerPort {
+    param([int]$Port)
+    $rows = @(Get-OCNetTcpConnectionRows)
     $result = @()
-    foreach ($c in $connections) {
-        $result += [pscustomobject]@{
-            LocalAddress = [string]$c.LocalAddress
-            LocalPort = [int]$c.LocalPort
-            OwningProcess = [int]$c.OwningProcess
+    foreach ($c in $rows) {
+        $localPort = 0
+        try { $localPort = [int]$c.LocalPort } catch { throw 'OPENCODE_LISTENER_INSPECTION_FAILED' }
+        if ($localPort -ne $Port) { continue }
+        $isListen = ([string]$c.State -ieq 'Listen')
+        if (-not $isListen) {
+            try { $isListen = ([int]$c.State -eq 2) } catch { $isListen = $false }
+        }
+        if (-not $isListen) { continue }
+        try {
+            $result += [pscustomobject]@{
+                LocalAddress = [string]$c.LocalAddress
+                LocalPort = $localPort
+                OwningProcess = [int]$c.OwningProcess
+            }
+        } catch {
+            throw 'OPENCODE_LISTENER_INSPECTION_FAILED'
         }
     }
     return @($result)
@@ -1157,7 +1228,7 @@ function Remove-OCStaleLifecycleMetadata {
     return @($removed)
 }
 
-function Remove-OCLifecycleFilesForInstance {
+function Remove-OCLifecycleFilesForInstanceUnlocked {
     param($Paths, [string]$InstanceId)
     if ($InstanceId -cnotmatch '^[0-9a-f]{64}$') { return $false }
     $removed = $false
@@ -1177,6 +1248,26 @@ function Remove-OCLifecycleFilesForInstance {
         }
     }
     return $removed
+}
+
+function Remove-OCLifecycleFilesForInstance {
+    param($Paths, [string]$InstanceId)
+    if ($InstanceId -cnotmatch '^[0-9a-f]{64}$') { return $false }
+    $lock = $null
+    try {
+        $lock = Enter-OCLifecycleMutex
+    } catch {
+        # Another lifecycle transition owns serialized cleanup right now; never
+        # delete shared metadata outside the lock.
+        if ((Get-OCExceptionCode $_) -ceq 'OPENCODE_LIFECYCLE_BUSY') { return $false }
+        throw
+    }
+    try {
+        # Re-read metadata under the lock and remove only this exact instance.
+        return (Remove-OCLifecycleFilesForInstanceUnlocked -Paths $Paths -InstanceId $InstanceId)
+    } finally {
+        Exit-OCLifecycleMutex -Lock $lock
+    }
 }
 
 function Send-OCProxyStopRequest {
@@ -1237,7 +1328,7 @@ function Invoke-OCProxyGracefulStop {
     [void](Send-OCProxyStopRequest -Paths $Paths -Snapshot $Snapshot)
     $after = Wait-OCProxyInstanceStopped -Paths $Paths -Guard $Guard -Snapshot $Snapshot -TimeoutMs $TimeoutMs
     $instanceId = [string]$Snapshot.Metadata.InstanceId
-    try { [void](Remove-OCLifecycleFilesForInstance -Paths $Paths -InstanceId $instanceId) } catch { }
+    try { [void](Remove-OCLifecycleFilesForInstanceUnlocked -Paths $Paths -InstanceId $instanceId) } catch { }
     return [pscustomobject]@{ Stopped = $true; InstanceId = $instanceId; Pid = [int]$Snapshot.Metadata.Pid }
 }
 
@@ -1317,6 +1408,9 @@ function Assert-OCServerInfoObject {
     $pidValue = Get-OCField $Object 'pid' $null
     if ($version -isnot [string] -or $version -cnotmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
         throw 'OPENCODE_SERVER_INFO_VERSION_INVALID'
+    }
+    if ($version -cne $script:OCSupportedServerVersion) {
+        throw 'OPENCODE_SERVER_VERSION_UNSUPPORTED'
     }
     if ($null -eq $pidValue -or $pidValue -is [string] -or $pidValue -is [bool]) {
         throw 'OPENCODE_SERVER_INFO_PID_INVALID'
@@ -1453,10 +1547,15 @@ function Invoke-OCServerDirectProbe {
     if ((Get-OCField $raw 'ok' $false) -ne $true) {
         throw 'OPENCODE_SERVER_PROBE_FAILED'
     }
+    $unauthRaw = Get-OCField $raw 'unauth' $null
+    if ($null -eq $unauthRaw -or (Get-OCField $unauthRaw 'ok' $false) -ne $true) {
+        throw 'OPENCODE_SERVER_UNAUTHENTICATED_CHECK_FAILED'
+    }
     $infoRaw = Get-OCField $raw 'info' $null
     if ($null -eq $infoRaw -or (Get-OCField $infoRaw 'ok' $false) -ne $true) {
         $code = [string](Get-OCField $infoRaw 'code' '')
         if ($code -ceq 'AUTH_FAILED') { throw 'OPENCODE_SERVER_AUTH_FAILED' }
+        if ($code -ceq 'VERSION_UNSUPPORTED') { throw 'OPENCODE_SERVER_VERSION_UNSUPPORTED' }
         throw 'OPENCODE_SERVER_HEALTH_FAILED'
     }
     $info = Assert-OCServerInfoObject -Object ([pscustomobject]@{
@@ -1513,62 +1612,119 @@ function Assert-OCServerIdleProbe {
     }
 }
 
+function Get-OCRequiredField {
+    param($Object, [string]$Name)
+    if ($null -eq $Object -or $Object -is [System.Array] -or $Object -is [string] -or
+        $Object -is [System.ValueType]) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    return ,$prop.Value
+}
+
+function ConvertTo-OCNonNegativeInt {
+    param($Value)
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [string]) {
+        throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    }
+    $text = [string]$Value
+    if ($text -cnotmatch '^[0-9]+$') { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    $number = 0
+    if (-not [int]::TryParse($text, [ref]$number) -or $number -lt 0) {
+        throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    }
+    return $number
+}
+
+function ConvertTo-OCInspectPositiveInt {
+    param($Value)
+    $number = ConvertTo-OCNonNegativeInt -Value $Value
+    if ($number -le 0) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    return $number
+}
+
 function Get-OCServerSnapshot {
     param($Guard, $Paths)
     $conflicts = @()
     $exactServers = @()
     $extraOpenCode = @()
-    $listeners = @()
+    $normalizedListeners = @()
     $relayProcesses = @()
     if (-not $Guard.Running) {
         return [pscustomobject]@{
             Kind = 'Absent'; ContainerRunning = $false; Server = $null; ExtraOpenCode = @();
             Listeners = @(); Listener4096 = $null; Descendants = @(); RelayProcesses = @();
-            ConflictReasons = @()
+            ConflictReasons = @(); DiagnosticsVerified = $false
         }
     }
     $raw = Invoke-OCContainerNode -Guard $Guard -Paths $Paths -Mode 'inspect' -TimeoutMs 15000
-    if ((Get-OCField $raw 'ok' $false) -ne $true) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    $okValue = Get-OCRequiredField $raw 'ok'
+    if ($okValue -isnot [bool] -or $okValue -ne $true) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
     foreach ($name in @('exactServers','extraOpenCode','listeners','relayProcesses')) {
-        $prop = $raw.PSObject.Properties[$name]
-        if ($null -eq $prop -or -not ($prop.Value -is [System.Array])) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+        $value = Get-OCRequiredField $raw $name
+        if (-not ($value -is [System.Array])) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
     }
-    $extraOpenCode = @($raw.extraOpenCode)
-    $listeners = @($raw.listeners)
-    $relayProcesses = @($raw.relayProcesses)
+    foreach ($e in @($raw.extraOpenCode)) {
+        $ePid = ConvertTo-OCInspectPositiveInt -Value (Get-OCRequiredField $e 'pid')
+        $ePpid = ConvertTo-OCNonNegativeInt -Value (Get-OCRequiredField $e 'ppid')
+        $eKind = Get-OCRequiredField $e 'kind'
+        $eTicks = Get-OCRequiredField $e 'startTicks'
+        if ($eKind -isnot [string] -or [string]::IsNullOrWhiteSpace($eKind) -or
+            $eTicks -isnot [string] -or $eTicks -cnotmatch '^[0-9]+$') {
+            throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
+        }
+        $extraOpenCode += [pscustomobject]@{ Pid = $ePid; Ppid = $ePpid; Kind = $eKind; StartTicks = $eTicks }
+    }
     foreach ($s in @($raw.exactServers)) {
-        $pidVal = 0
-        $uidVal = 0
-        try {
-            $pidVal = ConvertTo-OCPositiveInt -Value (Get-OCField $s 'pid') -Label 'server-pid'
-            $uidVal = ConvertTo-OCPositiveInt -Value (Get-OCField $s 'uid') -Label 'server-uid'
-        } catch { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
-        $startTicks = [string](Get-OCField $s 'startTicks' '')
-        if ($startTicks -cnotmatch '^[0-9]+$' -or $uidVal -ne 1000) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
-        $descProp = $s.PSObject.Properties['descendants']
-        $desc = @()
-        if ($null -ne $descProp -and $descProp.Value -is [System.Array]) { $desc = @($descProp.Value) }
+        $pidVal = ConvertTo-OCInspectPositiveInt -Value (Get-OCRequiredField $s 'pid')
+        $ppidVal = ConvertTo-OCNonNegativeInt -Value (Get-OCRequiredField $s 'ppid')
+        $uidVal = ConvertTo-OCInspectPositiveInt -Value (Get-OCRequiredField $s 'uid')
+        $startTicks = Get-OCRequiredField $s 'startTicks'
+        if ($uidVal -ne 1000 -or $startTicks -isnot [string] -or $startTicks -cnotmatch '^[0-9]+$') {
+            throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
+        }
+        $descRaw = Get-OCRequiredField $s 'descendants'
+        if (-not ($descRaw -is [System.Array])) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+        $descList = @()
+        foreach ($d in @($descRaw)) {
+            $dPid = ConvertTo-OCInspectPositiveInt -Value (Get-OCRequiredField $d 'pid')
+            $dPpid = ConvertTo-OCNonNegativeInt -Value (Get-OCRequiredField $d 'ppid')
+            $dComm = Get-OCRequiredField $d 'comm'
+            if ($dComm -isnot [string] -or [string]::IsNullOrWhiteSpace($dComm)) {
+                throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
+            }
+            $descList += [pscustomobject]@{ Pid = $dPid; Ppid = $dPpid; Comm = [string]$dComm }
+        }
         $exactServers += [pscustomobject]@{
-            Pid = $pidVal; StartTicks = $startTicks; Uid = $uidVal; Descendants = @($desc)
+            Pid = $pidVal; Ppid = $ppidVal; Uid = $uidVal; StartTicks = [string]$startTicks;
+            Descendants = @($descList)
         }
     }
-    foreach ($l in $listeners) {
-        $lpid = $null
-        if ($null -ne $l.PSObject.Properties['pid'] -and $null -ne $l.pid) {
-            try { $lpid = ConvertTo-OCPositiveInt -Value $l.pid -Label 'listener-pid' } catch { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+    foreach ($l in @($raw.listeners)) {
+        $lfam = Get-OCRequiredField $l 'family'
+        $laddr = Get-OCRequiredField $l 'address'
+        $lport = ConvertTo-OCInspectPositiveInt -Value (Get-OCRequiredField $l 'port')
+        if ($lfam -isnot [string] -or @('tcp','tcp6') -notcontains $lfam -or
+            $laddr -isnot [string] -or [string]::IsNullOrWhiteSpace($laddr) -or $laddr.Length -gt 64) {
+            throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
         }
-        $lport = ConvertTo-OCPositiveInt -Value (Get-OCField $l 'port') -Label 'listener-port'
-        $laddr = [string](Get-OCField $l 'address' '')
-        if ($laddr.Length -eq 0 -or $laddr.Length -gt 64) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
-        # Normalize into validated listener objects below.
-    }
-    $normalizedListeners = @()
-    foreach ($l in $listeners) {
+        $pidProp = $l.PSObject.Properties['pid']
+        if ($null -eq $pidProp) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
         $lpid = $null
-        if ($null -ne $l.PSObject.Properties['pid'] -and $null -ne $l.pid) { $lpid = [int]$l.pid }
+        if ($null -ne $pidProp.Value) {
+            $lpid = ConvertTo-OCInspectPositiveInt -Value $pidProp.Value
+        }
         $normalizedListeners += [pscustomobject]@{
-            Address = [string]$l.address; Port = [int]$l.port; Pid = $lpid
+            Family = [string]$lfam; Address = [string]$laddr; Port = $lport; Pid = $lpid
         }
+    }
+    foreach ($rp in @($raw.relayProcesses)) {
+        $rPid = ConvertTo-OCInspectPositiveInt -Value (Get-OCRequiredField $rp 'pid')
+        $rPpid = ConvertTo-OCNonNegativeInt -Value (Get-OCRequiredField $rp 'ppid')
+        $rTicks = Get-OCRequiredField $rp 'startTicks'
+        if ($rTicks -isnot [string] -or $rTicks -cnotmatch '^[0-9]+$') {
+            throw 'OPENCODE_CONTAINER_INSPECT_INVALID'
+        }
+        $relayProcesses += [pscustomobject]@{ Pid = $rPid; Ppid = $rPpid; StartTicks = [string]$rTicks }
     }
     if ($exactServers.Count -gt 1) { $conflicts += 'DUPLICATE_OPENCODE_SERVER' }
     if ($extraOpenCode.Count -gt 0) { $conflicts += 'UNEXPECTED_OPENCODE_PROCESS' }
@@ -1585,7 +1741,9 @@ function Get-OCServerSnapshot {
         } else {
             $listener4096 = $l4096[0]
         }
-        $otherServerListeners = @($normalizedListeners | Where-Object { $_.Pid -eq $server.Pid -and -not ($_.Port -eq $script:OCServerPort -and $_.Address -ceq '127.0.0.1') })
+        $otherServerListeners = @($normalizedListeners | Where-Object {
+            $_.Pid -eq $server.Pid -and -not ($_.Port -eq $script:OCServerPort -and $_.Address -ceq '127.0.0.1')
+        })
         if ($otherServerListeners.Count -gt 0) { $conflicts += 'UNEXPECTED_SERVER_LISTENER' }
     } else {
         $l4096 = @($normalizedListeners | Where-Object { $_.Port -eq $script:OCServerPort })
@@ -1598,7 +1756,8 @@ function Get-OCServerSnapshot {
         Kind = $kind; ContainerRunning = $true; Server = $server;
         ExtraOpenCode = @($extraOpenCode); Listeners = @($normalizedListeners);
         Listener4096 = $listener4096; Descendants = @($descendants);
-        RelayProcesses = @($relayProcesses); ConflictReasons = @($conflicts | Select-Object -Unique)
+        RelayProcesses = @($relayProcesses); ConflictReasons = @($conflicts | Select-Object -Unique);
+        DiagnosticsVerified = $true
     }
 }
 
@@ -1645,28 +1804,62 @@ function Wait-OCServerReady {
 }
 
 function Wait-OCServerStopped {
-    param($Guard, $Paths, [int]$ExpectedPid, [int]$TimeoutMs = 20000)
+    param($Guard, $Paths, [int]$ExpectedPid = 0, [int]$TimeoutMs = 20000)
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    $lastReason = 'PROCESS_OR_LISTENER_PRESENT'
     while ([DateTime]::UtcNow -lt $deadline) {
         $snap = Get-OCServerSnapshot -Guard $Guard -Paths $Paths
+        if ($snap.Kind -eq 'Conflict' -and @($snap.ConflictReasons) -contains 'DUPLICATE_OPENCODE_SERVER') {
+            throw 'OPENCODE_STOP_SERVER_REPLACED'
+        }
+        if ($snap.Kind -eq 'Present' -or ($snap.Kind -eq 'Conflict' -and $null -ne $snap.Server)) {
+            if ($null -ne $snap.Server) {
+                if ($ExpectedPid -le 0 -or [int]$snap.Server.Pid -ne $ExpectedPid) {
+                    throw 'OPENCODE_STOP_SERVER_REPLACED'
+                }
+            }
+            if ($snap.Kind -eq 'Conflict') { $lastReason = 'CONFLICT' }
+            else { $lastReason = 'PROCESS_OR_LISTENER_PRESENT' }
+            Start-Sleep -Milliseconds $script:OCPollIntervalMs
+            continue
+        }
         if ($snap.Kind -eq 'Conflict') {
-            $still = $false
-            if ($null -ne $snap.Server -and [int]$snap.Server.Pid -eq $ExpectedPid) { $still = $true }
-            if (-not $still -and $null -ne $snap.Listener4096 -and [int]$snap.Listener4096.Pid -eq $ExpectedPid) { $still = $true }
-            if (-not $still) {
+            $lastReason = 'CONFLICT'
+            Start-Sleep -Milliseconds $script:OCPollIntervalMs
+            continue
+        }
+        if ($snap.Kind -eq 'Absent') {
+            if ($null -ne $snap.Server -or $null -ne $snap.Listener4096 -or
+                @($snap.ExtraOpenCode).Count -ne 0 -or @($snap.ConflictReasons).Count -ne 0) {
+                $lastReason = 'CONFLICT'
                 Start-Sleep -Milliseconds $script:OCPollIntervalMs
                 continue
             }
-        }
-        if ($snap.Kind -eq 'Absent') {
-            if ($null -eq $snap.Listener4096) { return $snap }
-        }
-        if ($snap.Kind -eq 'Present' -and [int]$snap.Server.Pid -ne $ExpectedPid) {
-            return $snap
+            if (@($snap.RelayProcesses).Count -eq 0) { return $snap }
+            $lastReason = 'RELAY_PROCESSES_REMAIN'
+            Start-Sleep -Milliseconds $script:OCPollIntervalMs
+            continue
         }
         Start-Sleep -Milliseconds $script:OCPollIntervalMs
     }
+    if ($lastReason -ceq 'RELAY_PROCESSES_REMAIN') { throw 'OPENCODE_STOP_RELAY_PROCESSES_REMAIN' }
+    if ($lastReason -ceq 'CONFLICT') { throw 'OPENCODE_STOP_SERVER_STATE_UNKNOWN' }
     throw 'OPENCODE_STOP_SERVER_TIMEOUT'
+}
+
+function Wait-OCProxyFullyStopped {
+    param($Paths, $Guard, [int]$TimeoutMs = 15000)
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $snap = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
+        if ($snap.Kind -eq 'Stopped' -and @($snap.ExactProcesses).Count -eq 0 -and
+            @($snap.Listeners).Count -eq 0 -and [string]$snap.MetadataState -ceq 'Absent') {
+            return $snap
+        }
+        if ($snap.Kind -eq 'Conflict') { throw 'OPENCODE_STOP_PROXY_STATE_UNKNOWN' }
+        Start-Sleep -Milliseconds $script:OCPollIntervalMs
+    }
+    throw 'OPENCODE_STOP_PROXY_STATE_UNKNOWN'
 }
 
 function Get-OCProcessStartUtc {
@@ -1886,6 +2079,9 @@ function Invoke-OCLifecycleStatus {
         return New-OCActionResult -Action 'Status' -Status 'STOPPED_CONTAINER_STOPPED' -ExitCode 0 -Fields $fields
     }
     if ($server.Kind -eq 'Absent' -and $proxy.Kind -eq 'Stopped') {
+        if (@($server.RelayProcesses).Count -gt 0) {
+            return New-OCActionResult -Action 'Status' -Status 'PARTIAL_ORPHAN_RELAY' -ExitCode 2 -Fields $fields
+        }
         return New-OCActionResult -Action 'Status' -Status 'STOPPED_CLEAN' -ExitCode 0 -Fields $fields
     }
     if ($server.Kind -eq 'Present' -and $proxy.Kind -eq 'Stopped') {
@@ -2184,6 +2380,9 @@ function Invoke-OCRecoverTransition {
         if (-not $Guard.Running) {
             if ($server.Kind -ne 'Absent') { throw 'OPENCODE_RECOVER_CONFLICT_UNKNOWN' }
             if ($proxy.Kind -in @('Managed','ManagedNoListener')) {
+                if (-not (Read-OCConfirmation -Prompt 'Stop existing managed OpenCode HTTPS proxy while the container is stopped? Type YES to continue:')) {
+                    throw 'OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED'
+                }
                 [void](Invoke-OCProxyGracefulStop -Paths $Paths -Guard $Guard -Snapshot $proxy -TimeoutMs $script:OCStopProxyTimeoutMs)
             } elseif ($proxy.Kind -ne 'Stopped') {
                 throw 'OPENCODE_RECOVER_CONFLICT_UNKNOWN'
@@ -2195,9 +2394,9 @@ function Invoke-OCRecoverTransition {
             $fields = New-OCBaseFields -Guard $Guard -Server $server -Proxy $proxy
             return New-OCActionResult -Action 'Recover' -Status 'STOPPED_CLEAN' -ExitCode 0 -Fields $fields
         }
-        if ($server.Kind -eq 'Present' -and $proxy.Kind -eq 'Managed') {
+        if ($server.Kind -eq 'Present' -and $proxy.Kind -in @('Managed','ManagedNoListener')) {
             $healthy = $null
-            if (-not $proxy.ContainerPinStale) {
+            if ($proxy.Kind -eq 'Managed' -and -not $proxy.ContainerPinStale) {
                 try {
                     $healthy = Get-OCProxyHealthViaHttps -Paths $Paths -Snapshot $proxy `
                         -ExpectedServerPid ([int]$server.Server.Pid)
@@ -2220,6 +2419,34 @@ function Invoke-OCRecoverTransition {
                 } catch {
                     throw 'OPENCODE_RECOVER_SERVER_HEALTH_UNKNOWN'
                 }
+                try {
+                    $null = Assert-OCServerIdleProbe -ProbeResult $probe -ServerPid ([int]$server.Server.Pid)
+                } catch {
+                    $code = Get-OCExceptionCode $_
+                    if ($code -match '^OPENCODE_STOP_(ACTIVE|PENDING)_') { throw 'OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK' }
+                    throw 'OPENCODE_RECOVER_PROXY_REPLACE_UNKNOWN'
+                }
+                if (@($server.Descendants).Count -gt 0) { throw 'OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK' }
+                if (-not (Read-OCConfirmation -Prompt 'Replace an unhealthy OpenCode HTTPS proxy while the OpenCode Server is running? Active-work check passed. Type YES to continue:')) {
+                    throw 'OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED'
+                }
+                # Re-check exact health/idle and identity immediately before stopping old Proxy.
+                try {
+                    $probeAfter = Invoke-OCServerDirectProbe -Guard $Guard -Paths $Paths -Password $openCodePassword `
+                        -ExpectedPid ([int]$server.Server.Pid)
+                    $null = Assert-OCServerIdleProbe -ProbeResult $probeAfter -ServerPid ([int]$server.Server.Pid)
+                } catch {
+                    $code = Get-OCExceptionCode $_
+                    if ($code -match '^OPENCODE_STOP_(ACTIVE|PENDING)_') { throw 'OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK' }
+                    throw 'OPENCODE_RECOVER_PROXY_REPLACE_UNKNOWN'
+                }
+                $serverNow = Get-OCServerSnapshot -Guard $Guard -Paths $Paths
+                if ($serverNow.Kind -ne 'Present' -or $null -eq $serverNow.Server -or
+                    [int]$serverNow.Server.Pid -ne [int]$server.Server.Pid -or
+                    [string]$serverNow.Server.StartTicks -cne [string]$server.Server.StartTicks) {
+                    throw 'OPENCODE_RECOVER_SERVER_STATE_CHANGED'
+                }
+                if (@($serverNow.Descendants).Count -gt 0) { throw 'OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK' }
                 [void](Invoke-OCProxyGracefulStop -Paths $Paths -Guard $Guard -Snapshot $proxy -TimeoutMs $script:OCStopProxyTimeoutMs)
                 try {
                     $trans = Start-OCProxyForServer -Paths $Paths -Guard $Guard -GoExecutable $GoExecutable `
@@ -2278,6 +2505,9 @@ function Invoke-OCRecoverTransition {
             $openCodePassword = $null
             try {
                 $openCodePassword = Read-OCPlainSecret -Prompt 'OpenCode Server password for recovery (never echoed)'
+                if (-not (Read-OCConfirmation -Prompt 'Replace/stop existing managed OpenCode HTTPS proxy while Server is absent? Type YES to continue:')) {
+                    throw 'OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED'
+                }
                 [void](Invoke-OCProxyGracefulStop -Paths $Paths -Guard $Guard -Snapshot $proxy -TimeoutMs $script:OCStopProxyTimeoutMs)
                 $serverCheck = Get-OCServerSnapshot -Guard $Guard -Paths $Paths
                 if ($serverCheck.Kind -ne 'Absent') { throw 'OPENCODE_RECOVER_SERVER_STATE_CHANGED' }
@@ -2327,6 +2557,10 @@ function Invoke-OCStopAction {
         if ($server.Kind -eq 'Conflict' -or $proxy.Kind -eq 'Conflict') { throw 'OPENCODE_STOP_CONFLICT_UNKNOWN' }
         if ($proxy.Kind -eq 'StaleMetadata' -and $server.Kind -eq 'Absent') {
             [void](Remove-OCStaleLifecycleMetadata -Paths $Paths -Snapshot $proxy)
+            if ($Guard.Running) {
+                [void](Wait-OCServerStopped -Guard $Guard -Paths $Paths -ExpectedPid 0 -TimeoutMs $script:OCStopServerTimeoutMs)
+            }
+            [void](Wait-OCProxyFullyStopped -Paths $Paths -Guard $Guard -TimeoutMs $script:OCStopProxyTimeoutMs)
             $fields = New-OCBaseFields -Guard $Guard -Server $null -Proxy $null
             $status = if ($Guard.Running) { 'STOPPED_CLEAN' } else { 'STOPPED_CONTAINER_STOPPED' }
             return New-OCActionResult -Action 'Stop' -Status $status -ExitCode 0 -Fields $fields
@@ -2380,6 +2614,11 @@ function Invoke-OCStopAction {
                 $stale = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
                 if ($stale.Kind -eq 'StaleMetadata') { [void](Remove-OCStaleLifecycleMetadata -Paths $Paths -Snapshot $stale) }
             }
+            # Final confirmation: no Server/Proxy, no matching listeners, no relay processes.
+            if ($Guard.Running) {
+                [void](Wait-OCServerStopped -Guard $Guard -Paths $Paths -ExpectedPid 0 -TimeoutMs $script:OCStopServerTimeoutMs)
+            }
+            [void](Wait-OCProxyFullyStopped -Paths $Paths -Guard $Guard -TimeoutMs $script:OCStopProxyTimeoutMs)
             $fields = New-OCBaseFields -Guard $Guard -Server $null -Proxy $null
             $status = if ($Guard.Running) { 'STOPPED_CLEAN' } else { 'STOPPED_CONTAINER_STOPPED' }
             return New-OCActionResult -Action 'Stop' -Status $status -ExitCode 0 -Fields $fields

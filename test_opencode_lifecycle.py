@@ -164,7 +164,10 @@ class OpenCodeLifecycleContract(unittest.TestCase):
     def test_interactive_only_opencode_password_and_preserved_dpapi(self):
         core = CORE.read_text(encoding="utf-8")
         self.assertIn("Read-Host -Prompt $Prompt -AsSecureString", core)
-        self.assertNotIn("Read-Host -Prompt $Prompt", core.replace("Read-Host -Prompt $Prompt -AsSecureString", ""))
+        plain_secret = core[core.index("function Read-OCPlainSecret"):core.index("function Read-OCConfirmation")]
+        self.assertIn("-AsSecureString", plain_secret)
+        self.assertNotIn("Read-Host -Prompt $Prompt\n", plain_secret.replace("Read-Host -Prompt $Prompt -AsSecureString", ""))
+        self.assertIn("function Read-OCConfirmation", core)
         self.assertIn("CreateIfMissing $false", core)
         self.assertIn("CreateIfMissing $true", core)
         self.assertNotIn("ConvertTo-SecureString", core)
@@ -268,6 +271,113 @@ class OpenCodeLifecycleContract(unittest.TestCase):
             self.assertIn(token, doc)
         self.assertIn("post-recheck", doc)
         self.assertIn("No automatic kill/runtime change", doc)
+
+    def test_stopped_clean_final_confirmation_and_diagnostics(self):
+        core = CORE.read_text(encoding="utf-8")
+        wait_server = core[core.index("function Wait-OCServerStopped"):core.index("function Wait-OCProxyFullyStopped")]
+        self.assertIn("OPENCODE_STOP_SERVER_REPLACED", wait_server)
+        self.assertIn("OPENCODE_STOP_RELAY_PROCESSES_REMAIN", wait_server)
+        present_branch = wait_server.split("if ($snap.Kind -eq 'Present' -or ($snap.Kind -eq 'Conflict' -and $null -ne $snap.Server))")[1].split("if ($snap.Kind -eq 'Absent')")[0]
+        self.assertNotIn("return $snap", present_branch)
+        self.assertNotIn("STOPPED_CLEAN", present_branch)
+        self.assertIn("function Wait-OCProxyFullyStopped", core)
+        self.assertIn("OPENCODE_STOP_PROXY_STATE_UNKNOWN", core)
+        stop_fn = core[core.index("function Invoke-OCStopAction"):core.index("function Assert-OCNativeRuntime")]
+        self.assertIn("Wait-OCProxyFullyStopped", stop_fn)
+        self.assertIn("Wait-OCServerStopped -Guard $Guard -Paths $Paths -ExpectedPid 0", stop_fn)
+        self.assertIn("PARTIAL_ORPHAN_RELAY", core)
+        inspect_val = core[core.index("function Get-OCServerSnapshot"):core.index("function Start-OCServerProcess")]
+        self.assertIn("Get-OCRequiredField $s 'descendants'", inspect_val)
+        self.assertIn("Get-OCRequiredField $raw $name", inspect_val)
+        self.assertIn("Get-OCRequiredField $rp 'startTicks'", inspect_val)
+        self.assertIn("Get-OCRequiredField $l 'family'", inspect_val)
+        self.assertNotIn("$desc = @()", inspect_val)
+
+    def test_metadata_cleanup_is_serialized_and_atomic_publish(self):
+        core = CORE.read_text(encoding="utf-8")
+        wrapper = core[core.index("function Remove-OCLifecycleFilesForInstance {"):core.index("function Send-OCProxyStopRequest")]
+        self.assertIn("Enter-OCLifecycleMutex", wrapper)
+        self.assertIn("Exit-OCLifecycleMutex", wrapper)
+        self.assertIn("Remove-OCLifecycleFilesForInstanceUnlocked", wrapper)
+        wait = core[core.index("function Wait-OCSupervisedProxy"):core.index("function Invoke-OCRecoverTransition")]
+        self.assertIn("Remove-OCLifecycleFilesForInstance -Paths $Paths -InstanceId", wait)
+        self.assertNotIn("Remove-OCLifecycleFilesForInstanceUnlocked", wait)
+        atomic = core[core.index("function Write-OCPrivateTextFileAtomic"):core.index("function Remove-OCPrivateFileVerified")]
+        self.assertIn("FortisOpenCodeAtomicFile", atomic)
+        self.assertIn("File.Replace(source, destination, null)", core)
+        self.assertNotIn("Remove-Item -LiteralPath $Path", atomic)
+        self.assertIn("Remove-Item -LiteralPath $temp", atomic)
+
+    def test_probe_negative_auth_and_supported_server_version(self):
+        core = CORE.read_text(encoding="utf-8")
+        probe = (HELPERS / "probe.js").read_text()
+        self.assertIn("$script:OCSupportedServerVersion = '2.5.1'", core)
+        self.assertIn("OPENCODE_SERVER_UNAUTHENTICATED_CHECK_FAILED", core)
+        self.assertIn("OPENCODE_SERVER_VERSION_UNSUPPORTED", core)
+        self.assertIn("SUPPORTED_SERVER_VERSIONS = ['2.5.1']", probe)
+        self.assertIn("checkUnauthenticated", probe)
+        self.assertIn("headers.Authorization = authHeader", probe)
+        self.assertIn("if (authHeader)", probe)
+        self.assertIn("UNAUTH_ACCEPTED", probe)
+        self.assertIn("UNAUTH_BODY_INVALID", probe)
+        self.assertIn("_tag !== 'UnauthorizedError'", probe)
+        self.assertIn("VERSION_UNSUPPORTED", probe)
+        self.assertIn("UNAUTH_CHECK_FAILED", probe)
+
+    def test_existing_acl_and_tls_are_fail_closed(self):
+        core = CORE.read_text(encoding="utf-8")
+        init_dir = core[core.index("function Initialize-OCPrivateDirectory"):core.index("function Set-OCNewPrivateFileAcl")]
+        self.assertIn("$existed = Test-Path -LiteralPath $Path", init_dir)
+        self.assertIn("Set-OCPrivateAcl -Path $Path -Label $Label -Directory $true", init_dir)
+        self.assertIn("Assert-OCPrivateAcl -Path $Path -Label $Label", init_dir)
+        before_set = init_dir.index("if (-not $existed)")
+        assert_text = init_dir.index("Assert-OCPrivateAcl -Path $Path -Label $Label", before_set)
+        self.assertLess(before_set, assert_text)
+        existing_branch = init_dir[init_dir.index("$item = Get-Item", assert_text):]
+        self.assertNotIn("Set-OCPrivateAcl", existing_branch)
+        tls = core[core.index("function Ensure-OCPilotTLS"):core.index("# Guard context and fixed container Node helpers")]
+        pre_existing = tls[:tls.index("$output = @(& $ProxyExe --init-tls")]
+        self.assertIn("Assert-OCPrivateFile -Path $pair[0] -Label $pair[1]", pre_existing)
+        self.assertNotIn("Protect-OCPrivateFile", pre_existing)
+        self.assertIn("Set-OCNewPrivateFileAcl -Path $pair[0] -Label $pair[1]", tls)
+        self.assertIn("Set-OCNewPrivateFileAcl -Path $temp -Label", core)
+        self.assertNotIn("Protect-OCPrivateFile -Path $pair[0]", core)
+
+    def test_listener_inspection_uses_empty_cim_projection(self):
+        core = CORE.read_text(encoding="utf-8")
+        listener = core[core.index("function Get-OCNetTcpConnectionRows"):core.index("function ConvertTo-OCPositiveInt")]
+        self.assertIn("Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPConnection'", listener)
+        self.assertIn("-ErrorAction Stop", listener)
+        self.assertIn("OPENCODE_LISTENER_INSPECTION_FAILED", listener)
+        self.assertNotIn("Get-NetTCPConnection", core)
+        self.assertIn("$isListen = ([string]$c.State -ieq 'Listen')", listener)
+        self.assertIn("([int]$c.State -eq 2)", listener)
+
+    def test_recover_proxy_replacement_requires_idle_check_and_confirmation(self):
+        core = CORE.read_text(encoding="utf-8")
+        recover = core[core.index("function Invoke-OCRecoverTransition"):core.index("function Invoke-OCStopAction")]
+        self.assertIn("function Read-OCConfirmation", core)
+        self.assertIn("OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK", recover)
+        self.assertIn("OPENCODE_RECOVER_PROXY_REPLACE_UNKNOWN", recover)
+        self.assertIn("OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED", recover)
+        self.assertIn("Assert-OCServerIdleProbe -ProbeResult $probe -ServerPid", recover)
+        self.assertIn("Assert-OCServerIdleProbe -ProbeResult $probeAfter -ServerPid", recover)
+        self.assertIn("Read-OCConfirmation", recover)
+        missing = recover[recover.index("if ($server.Kind -eq 'Present' -and $proxy.Kind -eq 'Stopped')"):
+                          recover.index("if ($server.Kind -eq 'Absent' -and $proxy.Kind -in @('Managed','ManagedNoListener'))")]
+        self.assertIn("Start-OCProxyForServer", missing)
+        self.assertNotIn("Stop-OCServerProcess", missing)
+        self.assertNotIn("Invoke-OCProxyGracefulStop", missing)
+        self.assertNotIn("Read-OCConfirmation", missing)
+        doc = (ROOT / "docs/OPENCODE-LIFECYCLE.md").read_text(encoding="utf-8")
+        for token in ("2.5.1", "OPENCODE_SERVER_VERSION_UNSUPPORTED",
+                      "OPENCODE_SERVER_UNAUTHENTICATED_CHECK_FAILED",
+                      "OPENCODE_STOP_SERVER_REPLACED",
+                      "OPENCODE_STOP_RELAY_PROCESSES_REMAIN",
+                      "OPENCODE_RECOVER_PROXY_REPLACE_ACTIVE_WORK",
+                      "OPENCODE_RECOVER_REPLACE_NOT_CONFIRMED",
+                      "never re-ACLed", "atomic same-directory replacement"):
+            self.assertIn(token, doc)
 
 
 if __name__ == "__main__":
