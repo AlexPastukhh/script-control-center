@@ -18,6 +18,7 @@ Windows update. Для Docker task → GitHub → Windows обязательны
 - `ScriptCatalog.cs` implements the script registration, status and log-view UI; `Script-Runner.ps1` runs supported registered commands in the configured mode.
 - The `Repo*-Worker.ps1`, `Updater-Worker.ps1`, and `Watcher-*.ps1` files are **Windows adapters**, not portable launchers or permission to change working infrastructure.
 - `BUNDLE-MANIFEST.md` documents the optional preset and external installed-file dependencies. Importing a preset is registration-only and does not launch the workers.
+- The former optional Qwen SSE launcher (`Start-Qwen-Fortis-MCP.ps1`) and its text import are retired fail-closed sources; Script Center does not launch Qwen or own its transport. Production Qwen MCP is the STDIO route in `qwen-fortis/stdio`, launched normally without CDP and compatible with its existing lifecycle. See [Qwen retirement](docs/QWEN-MCP-LAUNCHER.md).
 
 ## Ownership and canonical Windows source
 
