@@ -1,1 +1,5 @@
 launchers/**/*.ps1 -text
+# OpenCode Lifecycle pinned Go/JS sources must keep exact LF bytes for SHA-256 pins.
+opencode-proxy/** -text
+OpenCode-*.ps1 -text
+opencode-lifecycle-tests.ps1 -text
