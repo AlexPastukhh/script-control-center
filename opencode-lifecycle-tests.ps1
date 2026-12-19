@@ -145,7 +145,7 @@ function Reset-Sim {
         RawListenerRows = @(); RawListenerError = $false;
         ConfirmationCount = 0; ConfirmationYes = $true; ConfirmationFail = $false; OnConfirm = $null;
         InspectOverride = $null;
-        Password = 'OPENCODE_TEST_CANARY_PASSWORD_9f3a'; PromptCount = 0; PromptFail = $false;
+        Password = 'OPENCODE_TEST_CANARY_PASSWORD_9f3a'; PromptCount = 0; PromptFail = $false; OnPrompt = $null;
         NodeCalls = @{ inspect = 0; probe = 0; start = 0; terminate = 0 };
         ProxyProcessStartFail = $false; LastProxyConfig = $null; LastProxyProcess = $null;
         StopRequests = @(); TerminateCalls = 0; StartCalls = 0; HttpCalls = 0;
@@ -206,6 +206,7 @@ function Read-OCPlainSecret {
     param([string]$Prompt)
     $script:Sim.PromptCount++
     if ($script:Sim.PromptFail) { throw 'OPENCODE_PASSWORD_REQUIRED' }
+    if ($null -ne $script:Sim.OnPrompt) { & $script:Sim.OnPrompt }
     return [string]($script:Sim.Password)
 }
 
@@ -1327,6 +1328,57 @@ try {
     Assert-Equal $script:Sim.TerminateCalls 0 'malformed diagnostics transitions terminate nothing'
     Assert-Equal $script:Sim.PromptCount 0 'malformed diagnostics transitions prompt nothing'
     Assert-True (-not $script:Sim.LockBusy) 'malformed diagnostics transitions release lifecycle mutex'
+    $script:Sim.InspectOverride = $null
+
+    # 23j. Regression: post-prompt Start and post-stop Recover re-check actual state.
+    Reset-Sim
+    $script:Sim.Server = New-SimServer
+    Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
+    $script:Sim.Server = $null
+    $script:Sim.OnProxyStopped = { param() $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' }) }
+    $rRecPostStop = Invoke-SimRecover
+    Assert-Equal $rRecPostStop.Status 'PARTIAL_ORPHAN_RELAY' 'recover after proxy stop detects new orphan relay'
+    Assert-Equal $rRecPostStop.ExitCode 2 'recover after proxy stop orphan relay exit 2'
+    Assert-Equal $rRecPostStop.Fields['RELAY_PROCESSES'] '1' 'recover after proxy stop reports orphan relay count'
+    Assert-True (-not $rRecPostStop.WaitRequired) 'recover after proxy stop starts no supervisor'
+    Assert-Equal $script:Sim.PromptCount 1 'recover after proxy stop read password once'
+    Assert-Equal $script:Sim.ConfirmationCount 1 'recover after proxy stop requested replacement confirmation'
+    Assert-Equal @($script:Sim.StopRequests).Count 1 'recover after proxy stop gracefully stopped managed Proxy once'
+    Assert-Equal $script:Sim.StartCalls 0 'recover after proxy stop orphan relay starts no Server'
+    Assert-Equal $script:Sim.NodeCalls.start 0 'recover after proxy stop orphan relay invokes no start helper'
+    Assert-Equal $script:Sim.TerminateCalls 0 'recover after proxy stop orphan relay terminates nothing'
+    Assert-True ($null -eq $script:Sim.Server) 'recover after proxy stop orphan relay leaves Server absent'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 0 'recover after proxy stop orphan relay leaves Proxy stopped'
+    Assert-True (-not $script:Sim.LockBusy) 'recover after proxy stop orphan relay releases mutex'
+    $script:Sim.OnProxyStopped = $null
+
+    Reset-Sim
+    $script:Sim.OnPrompt = { param() $script:Sim.RelayProcesses = @([pscustomobject]@{ pid = 9001; ppid = 1; startTicks = '11' }) }
+    Assert-ThrowsCode { Invoke-SimStart } 'OPENCODE_START_RELAY_PROCESSES_REMAIN'
+    Assert-Equal $script:Sim.PromptCount 1 'start post-prompt orphan relay after password prompt'
+    Assert-Equal $script:Sim.StartCalls 0 'start post-prompt orphan relay starts no Server'
+    Assert-Equal $script:Sim.NodeCalls.start 0 'start post-prompt orphan relay invokes no start helper'
+    Assert-Equal $script:Sim.TerminateCalls 0 'start post-prompt orphan relay terminates nothing'
+    Assert-Equal @($script:Sim.ProxyProcesses).Count 0 'start post-prompt orphan relay starts no Proxy'
+    Assert-True (-not $script:Sim.LockBusy) 'start post-prompt orphan relay releases mutex'
+
+    Reset-Sim
+    $script:Sim.OnPrompt = { param() $script:Sim.Server = New-SimServer -ProcessId 5555 }
+    Assert-ThrowsCode { Invoke-SimStart } 'OPENCODE_START_PARTIAL_USE_RECOVER'
+    Assert-Equal $script:Sim.PromptCount 1 'start post-prompt Server conflict after password prompt'
+    Assert-Equal $script:Sim.StartCalls 0 'start post-prompt Server conflict starts no Server'
+    Assert-Equal $script:Sim.NodeCalls.start 0 'start post-prompt Server conflict invokes no start helper'
+    Assert-Equal $script:Sim.TerminateCalls 0 'start post-prompt Server conflict terminates nothing'
+    Assert-True (-not $script:Sim.LockBusy) 'start post-prompt Server conflict releases mutex'
+
+    Reset-Sim
+    $script:Sim.OnPrompt = { param() $script:Sim.InspectOverride = [pscustomobject]@{ ok = $false; error = 'INSPECT_HELPER_FAILED' } }
+    Assert-ThrowsCode { Invoke-SimStart } 'OPENCODE_CONTAINER_INSPECT_INVALID'
+    Assert-Equal $script:Sim.PromptCount 1 'start post-prompt unreliable diagnostics after password prompt'
+    Assert-Equal $script:Sim.StartCalls 0 'start post-prompt unreliable diagnostics starts no Server'
+    Assert-Equal $script:Sim.NodeCalls.start 0 'start post-prompt unreliable diagnostics invokes no start helper'
+    Assert-Equal $script:Sim.TerminateCalls 0 'start post-prompt unreliable diagnostics terminates nothing'
+    Assert-True (-not $script:Sim.LockBusy) 'start post-prompt unreliable diagnostics releases mutex'
     $script:Sim.InspectOverride = $null
 
     # 23b. Foreground supervisor WaitForExit cleanup runs outside mutex and removes only its lifecycle files.

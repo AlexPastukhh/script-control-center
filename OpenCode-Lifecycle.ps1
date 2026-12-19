@@ -53,7 +53,7 @@ $script:OCSourceHashes = @{
     'listener.go'            = 'a96ea02d58f04b77a5ada91688346efa08f97d024d955fca6849e0e91b5e27f9'
     'proxy.go'               = '1ae8ce3c8609f4f39517e7abfe40de0c57be572a7ee91fa4618f1d25a888909c'
     'lifecycle.go'           = '02bbbcdbc7260c1f8db38deb007df70ed97dc66f1d01fd09b8029b6228352c95'
-    'helpers/inspect.js'     = '25ad33f9067a4bbd9c1617c038891d88804f9d9af8e0f6af7cdc5f6ec050d005'
+    'helpers/inspect.js'     = '392a6957e03b1ad5b5b0e475a9de4688991f8726287d5b0d4de810502a84e89c'
     'helpers/probe.js'       = '7afb67796bd81c29b04dc0f18063b27ff78d85639c535bf96320692c40100d5e'
     'helpers/start.js'       = '68f89c07ea0f8f95b28d7ce018fe5f2901253b1a2bc4401433481a357bb47a6f'
     'helpers/terminate.js'   = 'd9acfb04667c549e59451c3130e3a691d73745cf9ead2a00a6430c7f128f6557'
@@ -2321,6 +2321,17 @@ function Invoke-OCStartTransition {
         $openCodePassword = $null
         try {
             $openCodePassword = Read-OCPlainSecret -Prompt 'OpenCode Server password (never echoed)'
+            # Re-check actual state after interactive input before starting anything.
+            $serverFresh = Get-OCServerSnapshot -Guard $Guard -Paths $Paths
+            $proxyFresh = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
+            if ($proxyFresh.Kind -eq 'LegacyOrUnmanaged') { throw 'OPENCODE_LEGACY_PROXY_DETECTED' }
+            if ($proxyFresh.Kind -eq 'StaleMetadataInvalid') { throw 'OPENCODE_STALE_STATE_INVALID' }
+            if ($serverFresh.Kind -eq 'Conflict' -or $proxyFresh.Kind -eq 'Conflict') { throw 'OPENCODE_CONFLICT_UNKNOWN' }
+            if (-not [bool]$serverFresh.DiagnosticsVerified) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
+            if (Test-OCServerOrphanRelay -Server $serverFresh) { throw 'OPENCODE_START_RELAY_PROCESSES_REMAIN' }
+            if ($serverFresh.Kind -ne 'Absent' -or $proxyFresh.Kind -ne 'Stopped') {
+                throw 'OPENCODE_START_PARTIAL_USE_RECOVER'
+            }
             $serverPid = Start-OCServerProcess -Guard $Guard -Paths $Paths -Password $openCodePassword
             try {
                 $server = Wait-OCServerReady -Guard $Guard -Paths $Paths -Password $openCodePassword `
@@ -2528,7 +2539,13 @@ function Invoke-OCRecoverTransition {
                 }
                 [void](Invoke-OCProxyGracefulStop -Paths $Paths -Guard $Guard -Snapshot $proxy -TimeoutMs $script:OCStopProxyTimeoutMs)
                 $serverCheck = Get-OCServerSnapshot -Guard $Guard -Paths $Paths
+                if (-not [bool]$serverCheck.DiagnosticsVerified) { throw 'OPENCODE_CONTAINER_INSPECT_INVALID' }
                 if ($serverCheck.Kind -ne 'Absent') { throw 'OPENCODE_RECOVER_SERVER_STATE_CHANGED' }
+                if (Test-OCServerOrphanRelay -Server $serverCheck) {
+                    $proxyCheck = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
+                    $fields = New-OCBaseFields -Guard $Guard -Server $serverCheck -Proxy $proxyCheck
+                    return New-OCActionResult -Action 'Recover' -Status 'PARTIAL_ORPHAN_RELAY' -ExitCode 2 -Fields $fields
+                }
                 try {
                     $serverPid = Start-OCServerProcess -Guard $Guard -Paths $Paths -Password $openCodePassword
                     $server = Wait-OCServerReady -Guard $Guard -Paths $Paths -Password $openCodePassword `

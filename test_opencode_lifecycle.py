@@ -27,14 +27,31 @@ function makeError(code) {
   error.code = code;
   return error;
 }
+const gonePrefixes = (scenario.gonePrefixes || []).slice();
+const goneCode = scenario.goneErrorCode || 'ENOENT';
+const errorSequences = scenario.errorSequences || {};
+let output = '';
 function makeReader(map, errors) {
   return function(path) {
+    for (const prefix of gonePrefixes) {
+      if (path.startsWith(prefix)) throw makeError(goneCode);
+    }
+    const sequence = errorSequences[path];
+    if (Array.isArray(sequence) && sequence.length) {
+      const code = sequence.shift();
+      if (code) throw makeError(code);
+    }
     if (Object.prototype.hasOwnProperty.call(errors, path)) throw makeError(errors[path]);
-    if (Object.prototype.hasOwnProperty.call(map, path)) return map[path];
+    if (Object.prototype.hasOwnProperty.call(map, path)) {
+      const value = map[path];
+      if (typeof value === 'string' && scenario.disappearAfter === path) {
+        gonePrefixes.push(scenario.disappearPrefix || ('/proc/' + scenario.disappearPid + '/'));
+      }
+      return value;
+    }
     throw makeError('ENOENT');
   };
 }
-let output = '';
 const mockFs = {
   readFileSync: makeReader(scenario.files || {}, scenario.fileErrors || {}),
   readlinkSync: makeReader(scenario.links || {}, scenario.linkErrors || {}),
@@ -84,6 +101,34 @@ def inspect_base_scenario():
         "fileErrors": {},
         "linkErrors": {},
         "dirErrors": {},
+    }
+
+def inspect_server_scenario():
+    return {
+        "dirs": {"/proc": ["777", "net"], "/proc/777/fd": ["5"]},
+        "files": {
+            "/proc/777/stat": inspect_proc_stat("777"),
+            "/proc/777/status": "Name:\topencode\nUid:\t1000\t1000\t1000\t1000\n",
+            "/proc/777/cmdline": "\x00".join([
+                "/workspace/repo/.fortis-opencode/bin/opencode", "serve",
+                "--hostname", "127.0.0.1", "--port", "4096", ""]),
+            "/proc/777/environ": (
+                "HOME=/home/node\0"
+                "XDG_CONFIG_HOME=/workspace/repo/.fortis-opencode/config\0"
+                "XDG_DATA_HOME=/workspace/repo/.fortis-opencode/data\0"
+                "XDG_STATE_HOME=/workspace/repo/.fortis-opencode/state\0"
+                "OPENCODE_PASSWORD=test-canary\0"
+            ),
+            "/proc/777/comm": "opencode\n",
+            "/proc/net/tcp": TCP_HEADER + "   0: 0100007F:1000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 4242 1 0000000000000000 100 0 0 10 0\n",
+            "/proc/net/tcp6": TCP_HEADER,
+        },
+        "links": {
+            "/proc/777/exe": "/workspace/repo/.fortis-opencode/lib/node_modules/@opencode/cli/bin/opencode.exe",
+            "/proc/777/cwd": "/workspace/repo",
+            "/proc/777/fd/5": "socket:[4242]",
+        },
+        "fileErrors": {}, "linkErrors": {}, "dirErrors": {},
     }
 
 
@@ -467,7 +512,7 @@ class OpenCodeLifecycleContract(unittest.TestCase):
 
     @unittest.skipUnless(NODE, "Node.js runtime required for real inspect.js VM regression tests")
     def test_inspect_helper_vm_observation_reliability(self):
-        # Truly empty inventory with readable proc tables is confirmed absence.
+        # Truly empty inventory with valid TCP headers is confirmed absence.
         empty = {
             "dirs": {"/proc": ["net", "self", "sys"]},
             "files": {"/proc/net/tcp": TCP_HEADER, "/proc/net/tcp6": TCP_HEADER},
@@ -479,28 +524,61 @@ class OpenCodeLifecycleContract(unittest.TestCase):
             "listeners": [], "relayProcesses": [],
         })
 
-        # Normal process disappearance at any applicable /proc read is not an error.
-        gone_cases = [
-            ("fileErrors", "/proc/123/stat", "ENOENT"),
-            ("fileErrors", "/proc/123/stat", "ESRCH"),
-            ("fileErrors", "/proc/123/status", "ENOENT"),
-            ("fileErrors", "/proc/123/cmdline", "ENOENT"),
-            ("linkErrors", "/proc/123/exe", "ENOENT"),
-            ("linkErrors", "/proc/123/cwd", "ESRCH"),
-            ("fileErrors", "/proc/123/environ", "ENOENT"),
-            ("fileErrors", "/proc/123/comm", "ENOENT"),
-            ("dirErrors", "/proc/123/fd", "ENOENT"),
-        ]
-        for bucket, path, code in gone_cases:
-            with self.subTest(gone=path, code=code):
+        # Whole-PID disappearance (ENOENT/ESRCH across bounded rechecks) is normal.
+        for code in ("ENOENT", "ESRCH"):
+            with self.subTest(gone=code):
                 scenario = inspect_base_scenario()
-                scenario[bucket][path] = code
+                scenario["gonePrefixes"] = ["/proc/123/"]
+                scenario["goneErrorCode"] = code
                 result = self._run_inspect_vm(scenario)
                 self.assertTrue(result.get("ok"), result)
                 self.assertEqual(result["exactServers"], [])
                 self.assertEqual(result["extraOpenCode"], [])
                 self.assertEqual(result["listeners"], [])
                 self.assertEqual(result["relayProcesses"], [])
+
+        # Mid-read process disappearance after a successful read is also normal.
+        for trigger in ("/proc/123/stat", "/proc/123/status", "/proc/123/cmdline",
+                        "/proc/123/exe", "/proc/123/environ", "/proc/123/comm"):
+            with self.subTest(disappear_after=trigger):
+                scenario = inspect_base_scenario()
+                scenario["disappearAfter"] = trigger
+                scenario["disappearPid"] = "123"
+                result = self._run_inspect_vm(scenario)
+                self.assertTrue(result.get("ok"), result)
+                self.assertEqual(result["exactServers"], [])
+                self.assertEqual(result["extraOpenCode"], [])
+                self.assertEqual(result["listeners"], [])
+                self.assertEqual(result["relayProcesses"], [])
+
+        # ENOENT/ESRCH on one file while the PID remains observable is fail-closed.
+        persistent_gone = [
+            ("fileErrors", "/proc/123/cmdline", "ENOENT"),
+            ("fileErrors", "/proc/123/cmdline", "ESRCH"),
+            ("fileErrors", "/proc/123/stat", "ENOENT"),
+            ("linkErrors", "/proc/123/exe", "ENOENT"),
+            ("dirErrors", "/proc/123/fd", "ENOENT"),
+        ]
+        for bucket, path, code in persistent_gone:
+            with self.subTest(persistent=path, code=code):
+                scenario = inspect_base_scenario()
+                scenario[bucket][path] = code
+                result = self._run_inspect_vm(scenario)
+                self.assertFalse(result.get("ok"), result)
+                self.assertEqual(result.get("error"), "INSPECT_HELPER_FAILED")
+
+        # A transient single-file ENOENT recovers through bounded recheck.
+        for path in ("/proc/777/stat", "/proc/777/status", "/proc/777/cmdline", "/proc/777/exe"):
+            with self.subTest(transient=path):
+                scenario = inspect_server_scenario()
+                scenario["errorSequences"] = {path: ["ENOENT"]}
+                result = self._run_inspect_vm(scenario)
+                self.assertTrue(result.get("ok"), result)
+                self.assertEqual(len(result["exactServers"]), 1)
+                self.assertEqual(result["exactServers"][0]["pid"], 777)
+                self.assertEqual(result["listeners"], [
+                    {"family": "tcp", "address": "127.0.0.1", "port": 4096, "pid": 777}
+                ])
 
         # Read errors that do not prove disappearance must not look like empty inventory.
         inaccessible_cases = [
@@ -526,34 +604,34 @@ class OpenCodeLifecycleContract(unittest.TestCase):
                 self.assertFalse(result.get("ok"), result)
                 self.assertEqual(result.get("error"), "INSPECT_HELPER_FAILED")
 
+        # Empty, damaged-header or truncated TCP tables are corrupted, not empty inventory.
+        corrupt_tables = [
+            ("empty-content", ""),
+            ("blank-content", " \\n"),
+            ("missing-header", "   0: 0100007F:1000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 4242 1 0 0 0 0 0 0 0\\n"),
+            ("damaged-header", TCP_HEADER.replace("local_address", "bad_address")),
+            ("truncated-header", TCP_HEADER.replace(" inode", "")),
+            ("truncated-row", TCP_HEADER + "   0: 0100007F:1000 00000000:0000 0A\\n"),
+            ("truncated-inode", TCP_HEADER + "   0: 0100007F:1000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0\\n"),
+            ("malformed-local", TCP_HEADER + "   0: 0100007F 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 4242 1 0 0 0 0 0 0 0\\n"),
+        ]
+        for label, tcp in corrupt_tables:
+            with self.subTest(corrupt=label):
+                scenario = inspect_base_scenario()
+                scenario["files"]["/proc/net/tcp"] = tcp
+                result = self._run_inspect_vm(scenario)
+                self.assertFalse(result.get("ok"), result)
+                self.assertEqual(result.get("error"), "INSPECT_HELPER_FAILED")
+        for family_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+            with self.subTest(empty_table=family_file):
+                scenario = inspect_base_scenario()
+                scenario["files"][family_file] = ""
+                result = self._run_inspect_vm(scenario)
+                self.assertFalse(result.get("ok"), result)
+                self.assertEqual(result.get("error"), "INSPECT_HELPER_FAILED")
+
         # Real exact-server and listener inventory still works through the same VM seam.
-        server = {
-            "dirs": {"/proc": ["777", "net"], "/proc/777/fd": ["5"]},
-            "files": {
-                "/proc/777/stat": inspect_proc_stat("777"),
-                "/proc/777/status": "Name:\topencode\nUid:\t1000\t1000\t1000\t1000\n",
-                "/proc/777/cmdline": "\x00".join([
-                    "/workspace/repo/.fortis-opencode/bin/opencode", "serve",
-                    "--hostname", "127.0.0.1", "--port", "4096", ""]),
-                "/proc/777/environ": (
-                    "HOME=/home/node\0"
-                    "XDG_CONFIG_HOME=/workspace/repo/.fortis-opencode/config\0"
-                    "XDG_DATA_HOME=/workspace/repo/.fortis-opencode/data\0"
-                    "XDG_STATE_HOME=/workspace/repo/.fortis-opencode/state\0"
-                    "OPENCODE_PASSWORD=test-canary\0"
-                ),
-                "/proc/777/comm": "opencode\n",
-                "/proc/net/tcp": TCP_HEADER + "   0: 0100007F:1000 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 4242 1 0000000000000000 100 0 0 10 0\n",
-                "/proc/net/tcp6": TCP_HEADER,
-            },
-            "links": {
-                "/proc/777/exe": "/workspace/repo/.fortis-opencode/lib/node_modules/@opencode/cli/bin/opencode.exe",
-                "/proc/777/cwd": "/workspace/repo",
-                "/proc/777/fd/5": "socket:[4242]",
-            },
-            "fileErrors": {}, "linkErrors": {}, "dirErrors": {},
-        }
-        result = self._run_inspect_vm(server)
+        result = self._run_inspect_vm(inspect_server_scenario())
         self.assertTrue(result.get("ok"), result)
         self.assertEqual(len(result["exactServers"]), 1)
         self.assertEqual(result["exactServers"][0]["pid"], 777)
@@ -576,8 +654,13 @@ class OpenCodeLifecycleContract(unittest.TestCase):
         self.assertIn("Test-OCServerOrphanRelay -Server $server", status_fn)
         self.assertIn("Test-OCServerOrphanRelay -Server $server", start_fn)
         self.assertIn("Test-OCServerOrphanRelay -Server $server", recover_fn)
-        for token in ("isProcessGone", "ENOENT", "ESRCH", "observationError", "readNetTable"):
+        for token in ("isProcessGone", "ENOENT", "ESRCH", "observationError", "readNetTable",
+                      "PROC_RECHECK_LIMIT", "probePidPersists", "net-header", "net-row"):
             self.assertIn(token, inspect_js)
+        self.assertIn("$serverFresh = Get-OCServerSnapshot", start_fn)
+        self.assertIn("$serverCheck = Get-OCServerSnapshot", recover_fn)
+        self.assertIn("Test-OCServerOrphanRelay -Server $serverCheck", recover_fn)
+        self.assertIn("$proxyFresh = Get-OCProxySnapshot", start_fn)
         self.assertNotIn("catch (_) { exe = ''; }", inspect_js)
         self.assertNotIn("catch (_) { comm = ''; }", inspect_js)
         doc = (ROOT / "docs/OPENCODE-LIFECYCLE.md").read_text(encoding="utf-8")
