@@ -1,0 +1,5 @@
+# Effective Work Dashboard — import once in Script Center > «Импорт из текста».
+# Update the Windows script-control-center main clone first.
+# "window" keeps the PowerShell console visible for startup errors and listener status.
+# This does not run or register anything until owner import.
+Effective Work — Dashboard | @app\Effective-Work-Dashboard.ps1 | window
