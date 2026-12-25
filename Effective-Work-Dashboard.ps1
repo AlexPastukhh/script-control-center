@@ -1,22 +1,26 @@
 #requires -Version 5.1
 <#
-Script Center adapter for the Effective Work Dashboard.
+Script Center adapter for the Effective Work v2 Dashboard.
 Launches the WinForms dashboard with Docker mode, without any interactive pause.
 Never builds Docker images, creates volumes, clones, pulls or installs anything.
 
-The dashboard reads dashboard.json from fortis-repo-test container via docker cp
-every 5 seconds and displays task tree, statuses, and recent sessions.
+The dashboard reads dashboard.json from fortis-repo-test container in read-only
+Docker mode every 5 seconds and displays task tree, statuses, and recent sessions.
 
-Auto-chat feature: when enabled for a task with status=in_progress, the dashboard
-starts an HTTP listener on port 18760 that serves commands to the Tampermonkey
-userscript, which inserts messages into ChatGPT textarea.
+Auto-chat feature: for a linked ChatGPT conversation and an active watched task,
+the dashboard listener on 127.0.0.1:18760 accepts response-finished events and
+serves one-shot send commands to the Tampermonkey userscript under the v2
+protocol. The launcher prefers effective-work-v2 and keeps a read-only v1 fallback.
 #>
 $ErrorActionPreference = 'Stop'
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'EFFWORK_WINDOWS_ONLY: run on Windows.' }
     
-    # Try common locations for the dashboard script
+    # Prefer Effective Work v2; keep the existing v1 locations as a fallback.
     $candidates = @(
+        (Join-Path $env:USERPROFILE 'Repos\effective-work-v2\windows\Dashboard.ps1'),
+        (Join-Path $env:USERPROFILE 'Repos\fortis-workspace\Workfiles\effective-work-v2\windows\Dashboard.ps1'),
+        (Join-Path $PSScriptRoot 'effective-work-v2\windows\Dashboard.ps1'),
         (Join-Path $env:USERPROFILE 'Repos\effective-work\windows\Dashboard.ps1'),
         (Join-Path $env:USERPROFILE 'Repos\fortis-workspace\Workfiles\effective-work\windows\Dashboard.ps1'),
         (Join-Path $PSScriptRoot 'effective-work\windows\Dashboard.ps1')
@@ -33,7 +37,7 @@ try {
     if (-not $dashboard) {
         throw "EFFWORK_DASHBOARD_MISSING: expected Dashboard.ps1 in one of:`r`n" + 
               ($candidates -join "`r`n") + "`r`n" +
-              "Install the effective-work dashboard or adjust the path in this launcher."
+              "Install the effective-work-v2 dashboard or adjust the path in this launcher."
     }
     
     $windowsPowerShell = Join-Path $PSHOME 'powershell.exe'
@@ -63,7 +67,7 @@ try {
     Write-Output "Effective Work: starting dashboard from $dashboard"
     Write-Output "Effective Work: Docker context desktop-linux verified, fortis-repo-test running"
     Write-Output "Effective Work: auto-chat HTTP listener will bind to 127.0.0.1:18760"
-    Write-Output "Effective Work: Tampermonkey userscript polls http://127.0.0.1:18760/api/autochat/poll"
+    Write-Output "Effective Work: Tampermonkey userscript uses http://127.0.0.1:18760/api/autochat/response-finished, http://127.0.0.1:18760/api/autochat/poll and http://127.0.0.1:18760/api/autochat/ack"
     
     & $windowsPowerShell -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File $dashboard -Docker
     if ($LASTEXITCODE -ne 0) { throw "EFFWORK_DASHBOARD_FAILED: exit code $LASTEXITCODE" }
