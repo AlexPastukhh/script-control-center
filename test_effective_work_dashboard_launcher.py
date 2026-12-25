@@ -8,8 +8,10 @@ ROOT = Path(__file__).resolve().parent
 class EffectiveWorkDashboardLauncherTest(unittest.TestCase):
     def test_prefers_effective_work_v2_without_changing_v1(self):
         source = (ROOT / "Effective-Work-Dashboard.ps1").read_text("utf-8-sig")
+        workspace = source.index(r"Repos\fortis-workspace\effective-work\windows\Dashboard.ps1")
         v2 = source.index(r"Repos\effective-work-v2\windows\Dashboard.ps1")
         v1 = source.index(r"Repos\effective-work\windows\Dashboard.ps1")
+        self.assertLess(workspace, v2, "workspace-repository v2 source must be preferred")
         self.assertLess(v2, v1, "v2 must be selected before the legacy v1 fallback")
         for marker in (
             "#requires -Version 5.1",
