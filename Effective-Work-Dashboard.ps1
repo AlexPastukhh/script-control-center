@@ -10,7 +10,9 @@ Docker mode every 5 seconds and displays task tree, statuses, and recent session
 Auto-chat feature: for a linked ChatGPT conversation and an active watched task,
 the dashboard listener on 127.0.0.1:18760 accepts response-finished events and
 serves one-shot send commands to the Tampermonkey userscript under the v2
-protocol. The launcher prefers effective-work-v2 and keeps a read-only v1 fallback.
+protocol. The launcher prefers the workspace-repository effective-work source
+(`Repos\fortis-workspace\effective-work\windows\Dashboard.ps1`), then standalone
+effective-work-v2 locations, and keeps a read-only v1 fallback.
 #>
 $ErrorActionPreference = 'Stop'
 try {
@@ -18,6 +20,7 @@ try {
     
     # Prefer Effective Work v2; keep the existing v1 locations as a fallback.
     $candidates = @(
+        (Join-Path $env:USERPROFILE 'Repos\fortis-workspace\effective-work\windows\Dashboard.ps1'),
         (Join-Path $env:USERPROFILE 'Repos\effective-work-v2\windows\Dashboard.ps1'),
         (Join-Path $env:USERPROFILE 'Repos\fortis-workspace\Workfiles\effective-work-v2\windows\Dashboard.ps1'),
         (Join-Path $PSScriptRoot 'effective-work-v2\windows\Dashboard.ps1'),
