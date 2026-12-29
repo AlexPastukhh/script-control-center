@@ -25,6 +25,8 @@ $script:OCStopServerTimeoutMs = 300
 $script:RealEnsureOCPilotTLS = (Get-Command Ensure-OCPilotTLS -CommandType Function).ScriptBlock
 $script:RealGetOCListenerPort = (Get-Command Get-OCListenerPort -CommandType Function).ScriptBlock
 $script:RealReadOCPlainSecret = (Get-Command Read-OCPlainSecret -CommandType Function).ScriptBlock
+$script:RealGetOCProxyProcesses = (Get-Command Get-OCProxyProcesses -CommandType Function).ScriptBlock
+$script:RealWaitOCProxyInstanceStopped = (Get-Command Wait-OCProxyInstanceStopped -CommandType Function).ScriptBlock
 
 $script:TestCount = 0
 function Assert-True { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw ('OC_TEST_FAILED: ' + $Message) }; $script:TestCount++ }
@@ -151,6 +153,9 @@ function Reset-Sim {
         StopRequests = @(); TerminateCalls = 0; StartCalls = 0; HttpCalls = 0;
         HttpMode = 'ok'; ProxyInfoPid = $null; ProxyInfoVersion = '2.5.1';
         ActiveSessions = 0; RunningShells = 0; PendingPermissions = 0; PendingForms = 0;
+        OnProxyProcessQuery = $null; ProxyQueryCount = 0; CimItems = @();
+        ProxyOwnerSid = 'S-1-5-21-TEST'; ProxySessionId = 1;
+        ProcessStateMap = @{}; VanishedPidMap = @{};
         Events = New-Object System.Collections.ArrayList
         Probe = [pscustomobject]@{
             AuthFail = $false; FailAll = $false; InfoFail = $false; UnauthFail = $false;
@@ -163,6 +168,23 @@ function Reset-Sim {
 function New-SimServer {
     param([int]$ProcessId = 5000, [string]$StartTicks = '111111')
     return [pscustomobject]@{ Pid = $ProcessId; StartTicks = $StartTicks; Uid = 1000 }
+}
+
+function New-SimCimProcess {
+    param([int]$ProcessId, [string]$ExecutablePath = '', [string]$InvokeError = '', $OwnerResult = $null)
+    $item = @{
+        ProcessId = $ProcessId
+        ExecutablePath = $ExecutablePath
+        _InvokeError = $InvokeError
+        _OwnerResult = $OwnerResult
+    }
+    $item | Add-Member -MemberType ScriptMethod -Name InvokeMethod -Value {
+        param($name, $a, $b)
+        if (-not [string]::IsNullOrEmpty([string]$this['_InvokeError'])) { throw [string]$this['_InvokeError'] }
+        return $this['_OwnerResult']
+    }
+    $item | Add-Member -MemberType ScriptMethod -Name Dispose -Value { param() }
+    return $item
 }
 
 function Add-SimManagedProxy {
@@ -238,7 +260,30 @@ function Exit-OCLifecycleMutex {
     }
 }
 
-function Get-OCProxyProcesses { param($Paths) return @($script:Sim.ProxyProcesses) }
+function Get-OCProxyProcesses {
+    param($Paths)
+    if ($null -ne $script:Sim.OnProxyProcessQuery) { & $script:Sim.OnProxyProcessQuery }
+    return @($script:Sim.ProxyProcesses)
+}
+function Get-OCProxyCimItems { return [pscustomobject]@{ Items = @($script:Sim.CimItems); Searcher = $null } }
+function Get-OCCurrentOwnerSid { return [string]$script:Sim.ProxyOwnerSid }
+function Get-OCCurrentSessionId { return [int]$script:Sim.ProxySessionId }
+function Test-OCProcessVanished {
+    param([int]$ProcessId)
+    if ($script:Sim.VanishedPidMap.ContainsKey([int]$ProcessId)) {
+        return [bool]$script:Sim.VanishedPidMap[[int]$ProcessId]
+    }
+    return $false
+}
+function Get-OCProcessByIdState {
+    param([int]$ProcessId)
+    if ($script:Sim.ProcessStateMap.ContainsKey([int]$ProcessId)) {
+        $value = $script:Sim.ProcessStateMap[[int]$ProcessId]
+        if ($value -is [System.Exception]) { throw $value }
+        return $value
+    }
+    return [pscustomobject]@{ Exists = $false; StartTimeUtc = $null; SessionId = 0 }
+}
 function Get-OCListenerPort {
     param([int]$Port)
     return @($script:Sim.Listeners | Where-Object { [int]$_.LocalPort -eq $Port })
@@ -1420,6 +1465,75 @@ try {
     }
     Assert-True (-not $startJs.Contains("writeSync(1, JSON.stringify(input")) 'start.js never serializes input/env to output'
     Assert-True (-not $startJs.Contains('JSON.stringify(env')) 'start.js never serializes env secrets to output'
+
+    # 23l. Regression: vanished CIM row/proxy exit race is skipped or coded, never raw UNEXPECTED.
+    Reset-Sim
+    $validOwner = @{ Sid = [string]$script:Sim.ProxyOwnerSid; ReturnValue = 0 }
+    $script:Sim.CimItems = @(New-SimCimProcess -ProcessId 7001 -ExecutablePath $script:Paths.ProxyExe -InvokeError 'ManagementException: process not found')
+    $script:Sim.VanishedPidMap[7001] = $true
+    $procs = @(& $script:RealGetOCProxyProcesses -Paths $script:Paths)
+    Assert-Equal @($procs).Count 0 'vanished InvokeMethod CIM row skipped'
+
+    $script:Sim.CimItems = @(New-SimCimProcess -ProcessId 7002 -ExecutablePath $script:Paths.ProxyExe -OwnerResult @{ Sid = $null; ReturnValue = 2 })
+    $script:Sim.VanishedPidMap[7002] = $true
+    $procs = @(& $script:RealGetOCProxyProcesses -Paths $script:Paths)
+    Assert-Equal @($procs).Count 0 'vanished nonzero-owner CIM row skipped'
+
+    $script:Sim.CimItems = @(New-SimCimProcess -ProcessId 7003 -ExecutablePath $script:Paths.ProxyExe -OwnerResult $validOwner)
+    $script:Sim.ProcessStateMap[7003] = [pscustomobject]@{ Exists = $false; StartTimeUtc = $null; SessionId = 0 }
+    $procs = @(& $script:RealGetOCProxyProcesses -Paths $script:Paths)
+    Assert-Equal @($procs).Count 0 'process disappeared before GetProcessById skipped'
+
+    $script:Sim.CimItems = @(New-SimCimProcess -ProcessId 7004 -ExecutablePath $script:Paths.ProxyExe -InvokeError 'Access denied')
+    $script:Sim.VanishedPidMap[7004] = $false
+    Assert-ThrowsCode { & $script:RealGetOCProxyProcesses -Paths $script:Paths | Out-Null } 'OPENCODE_PROCESS_INSPECTION_FAILED'
+
+    $script:Sim.CimItems = @(New-SimCimProcess -ProcessId 7005 -ExecutablePath $script:Paths.ProxyExe -OwnerResult $validOwner)
+    $script:Sim.ProcessStateMap[7005] = (New-Object System.InvalidOperationException 'raw .NET failure')
+    Assert-ThrowsCode { & $script:RealGetOCProxyProcesses -Paths $script:Paths | Out-Null } 'OPENCODE_PROCESS_INSPECTION_FAILED'
+
+    $script:Sim.CimItems = @(New-SimCimProcess -ProcessId 7006 -ExecutablePath $script:Paths.ProxyExe -OwnerResult $validOwner)
+    $script:Sim.ProcessStateMap[7006] = [pscustomobject]@{ Exists = $true; StartTimeUtc = [DateTime]::UtcNow; SessionId = 1 }
+    $procs = @(& $script:RealGetOCProxyProcesses -Paths $script:Paths)
+    Assert-Equal @($procs).Count 1 'live verified proxy row still returned'
+    Assert-Equal ([int]$procs[0].Pid) 7006 'live proxy pid preserved'
+    Assert-True ([bool]$procs[0].PathMatches) 'live proxy path matched'
+    Assert-True ([bool]$procs[0].OwnerMatches) 'live proxy owner matched'
+    Assert-True ([bool]$procs[0].SessionMatches) 'live proxy session matched'
+
+    Reset-Sim
+    Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
+    $snapBefore = Get-OCProxySnapshot -Paths $script:Paths -Guard $script:Sim.Guard
+    Assert-Equal $snapBefore.Kind 'Managed' 'proxy poll fixture starts managed'
+    $script:Sim.ProxyQueryCount = 0
+    $script:Sim.OnProxyProcessQuery = {
+        $script:Sim.ProxyQueryCount++
+        if ($script:Sim.ProxyQueryCount -ge 1) {
+            $script:Sim.ProxyProcesses = @()
+            $script:Sim.Listeners = @()
+        }
+    }
+    try {
+        $pollResult = & $script:RealWaitOCProxyInstanceStopped -Paths $script:Paths -Guard $script:Sim.Guard -Snapshot $snapBefore -TimeoutMs 200
+        Assert-Equal $pollResult.Kind 'StaleMetadata' 'proxy exit during poll returns stale metadata'
+        Assert-Equal ([string]$pollResult.Metadata.InstanceId) ([string]$snapBefore.Metadata.InstanceId) 'poll keeps exact proxy instance'
+    } finally { $script:Sim.OnProxyProcessQuery = $null }
+
+    Reset-Sim
+    Add-SimManagedProxy -ProxyId 7000 -ServerPid 5000
+    $snapBefore = Get-OCProxySnapshot -Paths $script:Paths -Guard $script:Sim.Guard
+    $script:Sim.OnProxyProcessQuery = { throw (New-Object System.InvalidOperationException 'raw CIM poll failure') }
+    try {
+        Assert-ThrowsCode { & $script:RealWaitOCProxyInstanceStopped -Paths $script:Paths -Guard $script:Sim.Guard -Snapshot $snapBefore -TimeoutMs 200 } 'OPENCODE_PROCESS_INSPECTION_FAILED'
+    } finally { $script:Sim.OnProxyProcessQuery = $null }
+
+    $inspectJs = [IO.File]::ReadAllText((Join-Path $Here 'opencode-proxy/helpers/inspect.js'), [Text.Encoding]::UTF8)
+    foreach ($needle in @(
+        'isExpectedPtyDaemon', 'EXPECTED_PTY_RUNTIME', 'PTY_EXE_PATTERN',
+        'expectedPtyPids', 'exactServerPids', 'XDG_CACHE_HOME', 'npm_config_cache'
+    )) {
+        Assert-True ($inspectJs.Contains($needle)) ("inspect.js missing expected token: " + $needle)
+    }
 
     # 24. Preservation sentinel and mutex/state after all flows; secret canary in failure outputs absent.
     Reset-Sim

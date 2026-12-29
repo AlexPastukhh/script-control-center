@@ -8,9 +8,15 @@ const EXPECTED_ARGS = ['serve', '--hostname', '127.0.0.1', '--port', '4096'];
 const EXPECTED_CONFIG = '/workspace/repo/.fortis-opencode/config';
 const EXPECTED_DATA = '/workspace/repo/.fortis-opencode/data';
 const EXPECTED_STATE = '/workspace/repo/.fortis-opencode/state';
+const EXPECTED_CACHE = '/workspace/repo/.fortis-opencode/cache';
+const EXPECTED_TMP = '/workspace/repo/.fortis-opencode/tmp';
+const EXPECTED_NPM_CACHE = '/workspace/repo/.fortis-opencode/npm-cache';
+const EXPECTED_PTY_RUNTIME = '/workspace/repo/.fortis-opencode/state/opencode/pty';
 const EXPECTED_HOME = '/home/node';
 const EXPECTED_CWD = '/workspace/repo';
 const EXPECTED_UID = 1000;
+const PTY_EXE_PATTERN = /^\/workspace\/repo\/\.fortis-opencode\/cache\/opencode\/bin\/opencode-pty\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/opencode-pty$/;
+const PTY_NAME_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RELAY_SHA256 = 'dbec845fd520d184ba621e139841c5a6f5520624d44a9153f578e14b47d48d0c';
 const PROC_RECHECK_LIMIT = 2;
 
@@ -146,7 +152,8 @@ function readProc(pid) {
     const eq = item.indexOf('=');
     if (eq < 1) continue;
     const key = item.slice(0, eq);
-    if (key === 'XDG_CONFIG_HOME' || key === 'XDG_DATA_HOME' || key === 'XDG_STATE_HOME' || key === 'HOME') {
+    if (key === 'XDG_CONFIG_HOME' || key === 'XDG_DATA_HOME' || key === 'XDG_STATE_HOME' ||
+        key === 'XDG_CACHE_HOME' || key === 'TMPDIR' || key === 'npm_config_cache' || key === 'HOME') {
       env[key] = item.slice(eq + 1);
     } else if (key === 'OPENCODE_PASSWORD' && item.length > eq + 1) {
       hasPassword = true;
@@ -172,6 +179,23 @@ function isExactServer(p) {
   if (p.env.XDG_CONFIG_HOME !== EXPECTED_CONFIG) return false;
   if (p.env.XDG_DATA_HOME !== EXPECTED_DATA) return false;
   if (p.env.XDG_STATE_HOME !== EXPECTED_STATE) return false;
+  if (!p.hasPassword) return false;
+  return true;
+}
+function isExpectedPtyDaemon(p, exactServerPids) {
+  if (!p || p.state === 'Z') return false;
+  if (p.uid !== EXPECTED_UID || p.euid !== EXPECTED_UID) return false;
+  if (p.cwd !== EXPECTED_CWD) return false;
+  if (!exactServerPids || !exactServerPids.has(p.ppid)) return false;
+  if (typeof p.exe !== 'string' || !PTY_EXE_PATTERN.test(p.exe)) return false;
+  if (!Array.isArray(p.argv) || p.argv.length !== 6) return false;
+  if (p.argv[0] !== p.exe || p.argv[1] !== 'daemon' ||
+      p.argv[2] !== '--runtime-dir' || p.argv[3] !== EXPECTED_PTY_RUNTIME ||
+      p.argv[4] !== '--name' || !PTY_NAME_PATTERN.test(p.argv[5])) return false;
+  if (p.env.HOME !== EXPECTED_HOME || p.env.XDG_CONFIG_HOME !== EXPECTED_CONFIG ||
+      p.env.XDG_DATA_HOME !== EXPECTED_DATA || p.env.XDG_STATE_HOME !== EXPECTED_STATE ||
+      p.env.XDG_CACHE_HOME !== EXPECTED_CACHE || p.env.TMPDIR !== EXPECTED_TMP ||
+      p.env.npm_config_cache !== EXPECTED_NPM_CACHE) return false;
   if (!p.hasPassword) return false;
   return true;
 }
@@ -315,6 +339,10 @@ try {
   }
   const exactServers = [];
   const extraOpenCode = [];
+  const exactServerPids = new Set(procs.filter(isExactServer).map((p) => p.pid));
+  const expectedPtyPids = new Set(procs
+    .filter((p) => isExpectedPtyDaemon(p, exactServerPids))
+    .map((p) => p.pid));
   for (const p of procs) {
     if (isExactServer(p)) {
       const descendants = [];
@@ -326,11 +354,13 @@ try {
         seen.add(childPid);
         const child = byPid.get(childPid);
         if (!child) continue;
-        descendants.push({ pid: child.pid, ppid: child.ppid, comm: child.comm });
+        if (!expectedPtyPids.has(childPid)) {
+          descendants.push({ pid: child.pid, ppid: child.ppid, comm: child.comm });
+        }
         for (const next of (children.get(childPid) || [])) stack.push(next);
       }
       exactServers.push({ pid: p.pid, ppid: p.ppid, uid: p.uid, startTicks: p.startTicks, descendants });
-    } else if (isOpenCodeProcess(p)) {
+    } else if (isOpenCodeProcess(p) && !expectedPtyPids.has(p.pid)) {
       const isService = p.argv.includes('serve') && p.argv.includes('--service');
       extraOpenCode.push({ pid: p.pid, ppid: p.ppid, kind: isService ? 'service' : 'other', startTicks: p.startTicks });
     }

@@ -3,6 +3,7 @@
 Never executes Windows PowerShell, Docker, OpenCode, Proxy, or a live endpoint.
 """
 from pathlib import Path
+import copy
 import hashlib
 import json
 import os
@@ -225,6 +226,48 @@ def inspect_server_scenario():
         },
         "fileErrors": {}, "linkErrors": {}, "dirErrors": {},
     }
+
+
+PTY_EXE = (
+    "/workspace/repo/.fortis-opencode/cache/opencode/bin/opencode-pty/"
+    "0.6.0-3a781ac5ff8bc189/opencode-pty"
+)
+PTY_RUNTIME = "/workspace/repo/.fortis-opencode/state/opencode/pty"
+PTY_NAME = "05f45973-207c-4a1c-b40f-d1e423ddd924"
+PTY_ENV = (
+    "HOME=/home/node\0"
+    "XDG_CONFIG_HOME=/workspace/repo/.fortis-opencode/config\0"
+    "XDG_DATA_HOME=/workspace/repo/.fortis-opencode/data\0"
+    "XDG_STATE_HOME=/workspace/repo/.fortis-opencode/state\0"
+    "XDG_CACHE_HOME=/workspace/repo/.fortis-opencode/cache\0"
+    "TMPDIR=/workspace/repo/.fortis-opencode/tmp\0"
+    "npm_config_cache=/workspace/repo/.fortis-opencode/npm-cache\0"
+    "OPENCODE_PASSWORD=test-canary\0"
+)
+
+
+def add_inspect_process(scenario, pid, ppid, argv, exe, comm, env="HOME=/home/node\0",
+                        cwd="/workspace/repo", uid=1000, fd_names=("0",)):
+    pid_text = str(pid)
+    scenario["dirs"].setdefault("/proc", [])
+    if pid_text not in scenario["dirs"]["/proc"]:
+        scenario["dirs"]["/proc"].append(pid_text)
+    scenario["dirs"][f"/proc/{pid_text}/fd"] = list(fd_names)
+    scenario["files"][f"/proc/{pid_text}/stat"] = inspect_proc_stat(pid_text, ppid=str(ppid))
+    scenario["files"][f"/proc/{pid_text}/status"] = (
+        f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+    )
+    scenario["files"][f"/proc/{pid_text}/cmdline"] = "\x00".join(argv) + "\x00"
+    scenario["files"][f"/proc/{pid_text}/environ"] = env
+    scenario["files"][f"/proc/{pid_text}/comm"] = f"{comm}\n"
+    scenario["links"][f"/proc/{pid_text}/exe"] = exe
+    scenario["links"][f"/proc/{pid_text}/cwd"] = cwd
+    for index, fd in enumerate(fd_names):
+        scenario["links"][f"/proc/{pid_text}/fd/{fd}"] = f"pipe:[{1000 + pid + index}]"
+
+
+def pty_argv(exe=PTY_EXE, runtime=PTY_RUNTIME, name=PTY_NAME):
+    return [exe, "daemon", "--runtime-dir", runtime, "--name", name]
 
 
 class OpenCodeLifecycleContract(unittest.TestCase):
@@ -776,8 +819,152 @@ class OpenCodeLifecycleContract(unittest.TestCase):
             "noexec", "does not add `exec`", "Start reports checked health",
             "HANDOFF_SAVED=YES", "gentle", "OpenCode-Recover",
             "incident", "multi-tab", "PROXY_UPSTREAM_ERROR",
+            "opencode-pty", "OPENCODE_PROCESS_INSPECTION_FAILED",
+            "OPENCODE_UNEXPECTED_ERROR", "RUNNING_HEALTHY",
+            "OPENCODE_GO_EXECUTABLE_REQUIRED", "serve --service",
+            "inbox-wait", "service.json", "Stop race hardening",
         ):
             self.assertIn(token, doc)
+
+    def test_stop_race_and_expected_pty_contract(self):
+        core = CORE.read_text(encoding="utf-8")
+        for token in (
+            "Test-OCProcessVanished", "Get-OCCurrentOwnerSid",
+            "Get-OCCurrentSessionId", "Get-OCProcessByIdState",
+            "Get-OCProxyCimItems", "OPENCODE_PROCESS_INSPECTION_FAILED",
+            "OPENCODE_UNEXPECTED_ERROR",
+        ):
+            self.assertIn(token, core)
+        ps1 = (ROOT / "opencode-lifecycle-tests.ps1").read_text(encoding="utf-8-sig")
+        for token in (
+            "RealGetOCProxyProcesses", "RealWaitOCProxyInstanceStopped",
+            "vanished InvokeMethod CIM row skipped",
+            "proxy exit during poll returns stale metadata",
+            "OPENCODE_PROCESS_INSPECTION_FAILED",
+            "isExpectedPtyDaemon",
+        ):
+            self.assertIn(token, ps1)
+        inspect_js = (HELPERS / "inspect.js").read_text(encoding="utf-8")
+        for token in (
+            "isExpectedPtyDaemon(p, exactServerPids)",
+            "PTY_EXE_PATTERN", "PTY_NAME_PATTERN", "EXPECTED_PTY_RUNTIME",
+            "expectedPtyPids.has(childPid)",
+            "!expectedPtyPids.has(p.pid)",
+        ):
+            self.assertIn(token, inspect_js)
+
+    def _pty_scenario(self, *, ppid=777, exe=PTY_EXE, argv=None, env=PTY_ENV,
+                      cwd="/workspace/repo", uid=1000):
+        scenario = inspect_server_scenario()
+        add_inspect_process(
+            scenario, 888, ppid,
+            argv if argv is not None else pty_argv(exe=exe),
+            exe, "opencode-pty", env=env, cwd=cwd, uid=uid)
+        return scenario
+
+    def test_inspect_helper_expected_pty_daemon_and_conflicts(self):
+        inspect_js = (HELPERS / "inspect.js").read_text(encoding="utf-8")
+        for token in (
+            "EXPECTED_PTY_RUNTIME", "PTY_EXE_PATTERN", "PTY_NAME_PATTERN",
+            "isExpectedPtyDaemon", "exactServerPids", "expectedPtyPids",
+            "XDG_CACHE_HOME", "npm_config_cache",
+        ):
+            self.assertIn(token, inspect_js)
+
+        # Expected direct-child pty daemon is allowed, excluded from extraOpenCode
+        # and from blocking descendants.
+        result = self._run_inspect_vm(self._pty_scenario())
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(len(result["exactServers"]), 1)
+        self.assertEqual(result["exactServers"][0]["descendants"], [])
+        self.assertEqual(result["extraOpenCode"], [])
+        self.assertEqual(result["relayProcesses"], [])
+
+        # Its shell child is still traversed and remains a blocking descendant.
+        scenario = self._pty_scenario()
+        add_inspect_process(
+            scenario, 889, 888, ["/bin/sh", "-c", "sleep 30"], "/bin/sh", "sh",
+            env="HOME=/home/node\0")
+        result = self._run_inspect_vm(scenario)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result["exactServers"][0]["descendants"], [
+            {"pid": 889, "ppid": 888, "comm": "sh"}
+        ])
+        self.assertEqual(result["extraOpenCode"], [])
+
+        # A shell grandchild under the expected daemon is also traversed.
+        scenario = self._pty_scenario()
+        add_inspect_process(
+            scenario, 889, 888, ["/bin/sh", "-c", "sleep 30"], "/bin/sh", "sh",
+            env="HOME=/home/node\0")
+        add_inspect_process(
+            scenario, 890, 889, ["/bin/sleep", "30"], "/bin/sleep", "sleep",
+            env="HOME=/home/node\0")
+        result = self._run_inspect_vm(scenario)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(
+            sorted((d["pid"], d["ppid"], d["comm"]) for d in result["exactServers"][0]["descendants"]),
+            [(889, 888, "sh"), (890, 889, "sleep")],
+        )
+        self.assertEqual(result["extraOpenCode"], [])
+
+        mismatch_cases = [
+            ("wrong-path", dict(exe=(
+                "/workspace/repo/.fortis-opencode/cache/opencode/bin/opencode-pty/"
+                "0.6.0-3a781ac5ff8bc189/sub/opencode-pty"))),
+            ("path-traversal", dict(exe=(
+                "/workspace/repo/.fortis-opencode/cache/opencode/bin/opencode-pty/"
+                "../evil/opencode-pty"))),
+            ("wrong-argv-runtime", dict(argv=pty_argv(runtime="/tmp/evil-runtime"))),
+            ("wrong-argv-name", dict(argv=pty_argv(name="not-a-uuid"))),
+            ("missing-argv-daemon", dict(argv=[PTY_EXE, "--runtime-dir", PTY_RUNTIME, "--name", PTY_NAME])),
+            ("wrong-env-cache", dict(env=PTY_ENV.replace(
+                "XDG_CACHE_HOME=/workspace/repo/.fortis-opencode/cache\0", "XDG_CACHE_HOME=/tmp\0"))),
+            ("wrong-env-tmp", dict(env=PTY_ENV.replace(
+                "TMPDIR=/workspace/repo/.fortis-opencode/tmp\0", "TMPDIR=/tmp\0"))),
+            ("missing-password-env", dict(env=PTY_ENV.replace(
+                "OPENCODE_PASSWORD=test-canary\0", ""))),
+            ("wrong-uid", dict(uid=0)),
+            ("wrong-cwd", dict(cwd="/tmp")),
+            ("orphan-parent", dict(ppid=1)),
+        ]
+        for label, kwargs in mismatch_cases:
+            with self.subTest(case=label):
+                result = self._run_inspect_vm(self._pty_scenario(**kwargs))
+                self.assertTrue(result.get("ok"), result)
+                self.assertEqual(len(result["exactServers"]), 1)
+                if kwargs.get("ppid") == 1:
+                    self.assertEqual(result["exactServers"][0]["descendants"], [])
+                else:
+                    self.assertIn(
+                        {"pid": 888, "ppid": 777, "comm": "opencode-pty"},
+                        result["exactServers"][0]["descendants"],
+                    )
+                self.assertIn(
+                    {"pid": 888, "ppid": kwargs.get("ppid", 777), "kind": "other",
+                     "startTicks": "12345"},
+                    result["extraOpenCode"],
+                )
+
+        # Unrelated/extra OpenCode service server remains a fail-closed conflict.
+        scenario = self._pty_scenario()
+        add_inspect_process(
+            scenario, 891, 1,
+            ["/workspace/repo/.fortis-opencode/bin/opencode", "serve", "--service"],
+            "/workspace/repo/.fortis-opencode/lib/node_modules/@opencode/cli/bin/opencode.exe",
+            "opencode", env=(
+                "HOME=/home/node\0"
+                "XDG_CONFIG_HOME=/workspace/repo/.fortis-opencode/config\0"
+                "XDG_DATA_HOME=/workspace/repo/.fortis-opencode/data\0"
+                "XDG_STATE_HOME=/workspace/repo/.fortis-opencode/state\0"
+                "OPENCODE_PASSWORD=test-canary\0"
+            ))
+        result = self._run_inspect_vm(scenario)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result["exactServers"][0]["descendants"], [])
+        self.assertEqual(result["extraOpenCode"], [
+            {"pid": 891, "ppid": 1, "kind": "service", "startTicks": "12345"}
+        ])
 
     @unittest.skipUnless(NODE, "Node.js runtime required for real inspect.js VM regression tests")
     def test_inspect_helper_vm_observation_reliability(self):
