@@ -52,6 +52,41 @@ No automatic kill/runtime change occurs in step 1–2.
 - TLS CA/server/key, OpenCode config/DB/XDG state, and other user files are preserved. Existing private directories/files are verified against expected owner/SYSTEM protected ACL and fail closed if drifted; ACLs are applied only when creating new objects (missing state subdirectories, newly created TLS/DPAPI/metadata/temp files). Existing DPAPI/TLS files are never re-ACLed or rewritten by normal Start/Recover. No automatic CA trust store import/removal.
 - `Status` never starts an OpenCode Server or CLI (`opencode api`/`service`); only fixed verified HTTP endpoints are used.
 
+## Server launch environment and P0 stability fix
+
+`opencode-proxy/helpers/start.js` starts the OpenCode Server with a fixed environment so native helper/cache files stay on the persistent workspace volume instead of noexec tmpfs (`/home/node`, `/tmp`):
+
+- `HOME=/home/node`
+- `XDG_CONFIG_HOME=/workspace/repo/.fortis-opencode/config`
+- `XDG_DATA_HOME=/workspace/repo/.fortis-opencode/data`
+- `XDG_STATE_HOME=/workspace/repo/.fortis-opencode/state`
+- `XDG_CACHE_HOME=/workspace/repo/.fortis-opencode/cache`
+- `TMPDIR=/workspace/repo/.fortis-opencode/tmp`
+- `npm_config_cache=/workspace/repo/.fortis-opencode/npm-cache`
+- `OPENCODE_PASSWORD` is passed only over stdin to the helper and then into the spawned server environment; it is never written to output, logs, state files or command lines.
+
+Before spawning, the helper `lstat`-checks each fixed XDG/cache/tmp/npm target directory: missing directories are created with mode `0700`; existing owned directories with group/other permissions are tightened to `0700`; a symlink, non-directory, wrong owner or chmod/create failure fails closed with `ENV_DIR_INVALID` and no Server is spawned. Config/data/state are not moved. The fix does not add `exec` to `/home/node` or `/tmp`; noexec tmpfs is preserved, and the cache/helper paths live under the workspace volume so they persist across container restart and cutover. `Start reports checked health` from the readiness probe (`SERVER_VERSION`, `AUTH_WINDOWS`, `AUTH_UPSTREAM`, active counts) instead of printing `UNKNOWN` for a fresh start; use read-only `OpenCode-Status` for later checks.
+
+Owner-run post-restart verification (read-only, never print the password):
+1. Run `OpenCode-Status` while idle/healthy; require `RUNNING_HEALTHY`, real `SERVER_VERSION`, `PROXY_CONTAINER_PIN=MATCH`, sane `RELAY_PROCESSES`/`SERVER_CHILDREN`.
+2. Verify only the three new keys in the server's `/proc/<pid>/environ` (`XDG_CACHE_HOME`, `TMPDIR`, `npm_config_cache`); do not dump the whole environ or `OPENCODE_PASSWORD`.
+3. Check server logs for absence of new `opencode-pty EACCES` and that pty commands use the pty daemon; verify watcher backend (`inotify` if available; if not, record as a separate OpenCode limitation and verify file-change/UI updates).
+4. If the watcher/pty check fails, preserve logs/evidence and roll back to the previous reviewed lifecycle/helper files; do not relax noexec or restart Docker.
+
+## Incident, proxy and multi-tab diagnostics (read-only first)
+
+1. Run clean `OpenCode-Status` (not `OpenCode-Start`) and record its output/screenshot, including `HEALTH`, `HEALTH_ERROR`, `PROXY_CONTAINER_PIN`, `SUPERVISOR`, `RELAY_PROCESSES`, `SERVER_CHILDREN`, active counts and whether `PROXY_UPSTREAM_ERROR` appears in the proxy console around the reported timestamp; the proxy error line deliberately contains no headers, credentials, paths or query strings.
+2. Correlate proxy error timestamps with the container OpenCode server log tail (`/api/event`, `/api/info` times) and lightweight cgroup/proc metrics. Do not run heavy `find`/`du` scans across the ~42 GB workspace and do not restart Docker.
+3. For multi-tab issues, compare 1/2/3+ tabs: refresh only the affected tab or open a new tab to determine whether the server is healthy and only SSE/proxy state is stale; capture active connection/relay counts and logs before any mutation.
+4. If proxy/server is unhealthy or stale and no active work exists, use the official idle-gated `OpenCode-Recover` (or supported Stop/Start flow); if active work/session exists, wait or let the owner explicitly stop own work. No force bypass, no auto-restart loop, no automatic kill of active OpenCode work.
+5. Preserve evidence before any mutation. Proxy 8/8 connection limits, HTTP/1.1-only TLS, 15 s response-header timeout and HTTP/2 remain unchanged until owner-run measurements demonstrate saturation/timeouts; do not raise limits blindly (hard max 32, measured value only after relay memory/thread budget review).
+
+## Container cutover, incident runbook and gentle pre-stop handoff
+
+- After a new container starts, the old Windows OpenCode proxy pin is stale. The owner runs the official `OpenCode-Start`/`OpenCode-Recover` flow (new pin/proxy; Server starts via the fixed `start.js` environment), then verifies clean `OpenCode-Status` with real version/active counts and the new container ID, proxy supervisor/pin, pty/watcher logs; browser tabs reload/reconnect as expected. No manual config/pin edits and no Docker restart.
+- Before any container stop that interrupts OpenCode, the last chat message must contain the complete self-contained owner-run sequence (commands, exact IDs/hashes/markers, Guard/Qwen/OpenCode/rollback paths, expected markers and stop conditions) so the owner is not left without instructions when the in-container chat is unavailable. The owner must copy/save that block outside the container and confirm `HANDOFF_SAVED=YES` before the stop effect.
+- Gentle process checks: do not gate cutover/OpenCode/Guard steps on Script Center stopping every Fortis Repo/Qwen/OpenCode/DC process or on zero active-client/idle proofs. The owner is responsible for closing Fortis Repo/Qwen/agent work as practical; container stop terminates in-container leftovers and a fresh container starts clean. Keep security/identity/Guard/pin checks strict; do not add process-absence gates or auto-kill Windows-side leftovers. OpenCode proxy/server restart remains owner-run via the official lifecycle when idle or per owner decision; no Docker restart loop.
+
 ## Endpoint and active-work verification
 
 `Status`/`Stop`/`Start` use fixed HTTPS loopback proxy endpoints (`https://127.0.0.1:14096`) after verifying exact proxy process/listener/TLS CA and CurrentUser trust:

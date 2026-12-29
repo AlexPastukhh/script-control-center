@@ -493,6 +493,13 @@ try {
     $r = Invoke-SimStart
     Assert-True $r.WaitRequired 'start requires supervisor wait'
     Assert-Equal $r.Status 'RUNNING_HEALTHY' 'start healthy'
+    Assert-Equal $r.Fields['SERVER_VERSION'] '2.5.1' 'start reports checked server version'
+    Assert-Equal $r.Fields['AUTH_WINDOWS'] 'OK' 'start reports checked Windows auth'
+    Assert-Equal $r.Fields['AUTH_UPSTREAM'] 'OK' 'start reports checked upstream auth'
+    Assert-Equal $r.Fields['ACTIVE_SESSIONS'] '0' 'start reports checked active session count'
+    Assert-Equal $r.Fields['RUNNING_SHELLS'] '0' 'start reports checked running shell count'
+    Assert-Equal $r.Fields['PENDING_PERMISSIONS'] '0' 'start reports checked pending permission count'
+    Assert-Equal $r.Fields['PENDING_FORMS'] '0' 'start reports checked pending form count'
     Assert-Equal $script:Sim.PromptCount 1 'start prompts once'
     Assert-True (-not $script:Sim.LockBusy) 'start releases lifecycle mutex before WaitForExit'
     Assert-Equal $script:Sim.LockAcquireCount 1 'one transition lock'
@@ -1394,6 +1401,25 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $script:Paths.InstanceFile)) 'supervisor wait cleanup removes own instance metadata'
     Assert-True (-not $script:Sim.LockBusy) 'supervisor wait cleanup does not hold mutex'
     Assert-Equal $oldInstance ([string]$waitResult.Fields['PROXY_INSTANCE']) 'wait result reports exact instance'
+
+    # 23k. Regression: Start env helper includes persistent cache/tmp/npm env and no secret output.
+    $startJs = [IO.File]::ReadAllText((Join-Path $Here 'opencode-proxy/helpers/start.js'), [Text.Encoding]::UTF8)
+    foreach ($needle in @(
+        "XDG_CACHE_HOME: '/workspace/repo/.fortis-opencode/cache'",
+        "TMPDIR: '/workspace/repo/.fortis-opencode/tmp'",
+        "npm_config_cache: '/workspace/repo/.fortis-opencode/npm-cache'",
+        "HOME: '/home/node'",
+        "XDG_CONFIG_HOME: '/workspace/repo/.fortis-opencode/config'",
+        "XDG_DATA_HOME: '/workspace/repo/.fortis-opencode/data'",
+        "XDG_STATE_HOME: '/workspace/repo/.fortis-opencode/state'",
+        "OPENCODE_PASSWORD: input.password",
+        'ensurePrivateDir',
+        "error: 'ENV_DIR_INVALID'"
+    )) {
+        Assert-True ($startJs.Contains($needle)) ("start.js missing expected token: " + $needle)
+    }
+    Assert-True (-not $startJs.Contains("writeSync(1, JSON.stringify(input")) 'start.js never serializes input/env to output'
+    Assert-True (-not $startJs.Contains('JSON.stringify(env')) 'start.js never serializes env secrets to output'
 
     # 24. Preservation sentinel and mutex/state after all flows; secret canary in failure outputs absent.
     Reset-Sim
