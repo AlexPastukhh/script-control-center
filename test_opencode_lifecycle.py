@@ -76,6 +76,101 @@ vm.runInNewContext(source, sandbox, { filename: 'inspect.js' });
 process.stdout.write(output);
 '''
 
+START_VM_HARNESS = r'''
+const realFs = require('fs');
+const vm = require('vm');
+const scenario = JSON.parse(realFs.readFileSync(0, 'utf8'));
+const source = realFs.readFileSync(process.env.START_HELPER, 'utf8');
+let output = '';
+const dirs = scenario.dirs || {};
+const calls = { lstat: [], mkdir: [], chmod: [], spawn: [] };
+function makeError(code) { const e = new Error(code); e.code = code; return e; }
+function entryFor(path) {
+  if (Object.prototype.hasOwnProperty.call(dirs, path)) return dirs[path];
+  throw makeError('ENOENT');
+}
+const mockFs = {
+  readFileSync: function(fd) {
+    if (fd === 0) return scenario.input;
+    throw new Error('unexpected read path');
+  },
+  writeSync: function(fd, data) {
+    if (fd !== 1) throw new Error('unexpected fd');
+    output += String(data);
+    return String(data).length;
+  },
+  lstatSync: function(path) {
+    calls.lstat.push(path);
+    const entry = entryFor(path);
+    if (entry.error) throw makeError(entry.error);
+    return {
+      uid: entry.uid,
+      mode: entry.mode,
+      isSymbolicLink: function() { return entry.isSymlink === true; },
+      isDirectory: function() { return entry.isFile !== true && entry.isSymlink !== true; }
+    };
+  },
+  mkdirSync: function(path, opts) {
+    calls.mkdir.push({ path: path, mode: opts && opts.mode });
+    if (scenario.mkdirError) throw makeError(scenario.mkdirError);
+    if (Object.prototype.hasOwnProperty.call(dirs, path)) throw makeError('EEXIST');
+    dirs[path] = { uid: scenario.uid, mode: 0o40000 | ((opts && opts.mode) || 0o777) };
+  },
+  chmodSync: function(path, mode) {
+    calls.chmod.push({ path: path, mode: mode });
+    if (scenario.chmodError) throw makeError(scenario.chmodError);
+    if (!Object.prototype.hasOwnProperty.call(dirs, path)) throw makeError('ENOENT');
+    dirs[path].mode = 0o40000 | mode;
+  }
+};
+const mockChildProcess = {
+  spawn: function(cmd, args, opts) {
+    calls.spawn.push({
+      cmd: cmd, args: args,
+      cwd: opts.cwd, detached: opts.detached, stdio: opts.stdio,
+      env: opts.env
+    });
+    if (scenario.spawnThrows) throw new Error('spawn failure');
+    if (scenario.spawnEvent === 'error') {
+      return {
+        pid: undefined,
+        once: function(event, cb) { if (event === 'error') cb(); return this; },
+        unref: function() {}
+      };
+    }
+    const child = {
+      pid: 4321,
+      once: function(event, cb) { if (event === 'spawn') cb(); return child; },
+      unref: function() {}
+    };
+    return child;
+  }
+};
+const sandbox = {
+  require: function(name) {
+    if (name === 'fs') return mockFs;
+    if (name === 'child_process') return mockChildProcess;
+    throw new Error('unexpected require ' + name);
+  },
+  Buffer: Buffer,
+  process: {
+    env: Object.assign({}, scenario.env || {}),
+    getuid: function() { return scenario.uid; },
+    exit: function(code) { const e = new Error('EXIT'); e.exitCode = code; throw e; }
+  },
+  setTimeout: function() { return { unref: function() {} }; },
+  console: console
+};
+let exitCode = null;
+try {
+  vm.runInNewContext(source, sandbox, { filename: 'start.js' });
+} catch (e) {
+  if (e && e.message === 'EXIT') exitCode = e.exitCode;
+  else throw e;
+}
+process.stdout.write(JSON.stringify({ output: output, exitCode: exitCode, calls: calls, dirs: dirs }));
+'''
+
 TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
 def inspect_proc_stat(pid, state="S", ppid="1", start_ticks="12345"):
@@ -509,6 +604,180 @@ class OpenCodeLifecycleContract(unittest.TestCase):
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual(len(lines), 1, proc.stdout + proc.stderr)
         return json.loads(lines[-1])
+
+    START_PASSWORD = "START_TEST_CANARY_PASSWORD_8c2f"
+    START_ENV_DIRS = {
+        "config": "/workspace/repo/.fortis-opencode/config",
+        "data": "/workspace/repo/.fortis-opencode/data",
+        "state": "/workspace/repo/.fortis-opencode/state",
+        "cache": "/workspace/repo/.fortis-opencode/cache",
+        "tmp": "/workspace/repo/.fortis-opencode/tmp",
+        "npm-cache": "/workspace/repo/.fortis-opencode/npm-cache",
+    }
+
+    def _start_scenario(self, dirs=None, **extra):
+        scenario = {
+            "uid": 1000,
+            "input": json.dumps({"password": self.START_PASSWORD}),
+            "env": {
+                "PATH": "/usr/bin",
+                "XDG_CACHE_HOME": "/tmp/old-cache",
+                "TMPDIR": "/tmp/old-tmp",
+            },
+            "dirs": dirs if dirs is not None else {
+                path: {"uid": 1000, "mode": 0o40700}
+                for path in self.START_ENV_DIRS.values()
+            },
+        }
+        scenario.update(extra)
+        return scenario
+
+    def _run_start_vm(self, scenario):
+        self.assertIsNotNone(NODE, "Node.js is required for start.js VM regression tests")
+        env = dict(os.environ)
+        env["START_HELPER"] = str(HELPERS / "start.js")
+        proc = subprocess.run(
+            [NODE, "-e", START_VM_HARNESS], input=json.dumps(scenario),
+            text=True, capture_output=True, env=env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        lines = [line for line in result["output"].splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, result["output"] + proc.stderr)
+        result["parsed"] = json.loads(lines[-1])
+        self.assertNotIn(self.START_PASSWORD, result["output"])
+        return result
+
+    def test_start_helper_env_and_directory_contract(self):
+        start_js = (HELPERS / "start.js").read_text(encoding="utf-8")
+        for token in (
+            "XDG_CACHE_HOME: '/workspace/repo/.fortis-opencode/cache'",
+            "TMPDIR: '/workspace/repo/.fortis-opencode/tmp'",
+            "npm_config_cache: '/workspace/repo/.fortis-opencode/npm-cache'",
+            "HOME: '/home/node'",
+            "XDG_CONFIG_HOME: '/workspace/repo/.fortis-opencode/config'",
+            "XDG_DATA_HOME: '/workspace/repo/.fortis-opencode/data'",
+            "XDG_STATE_HOME: '/workspace/repo/.fortis-opencode/state'",
+            "OPENCODE_PASSWORD: input.password",
+            "ensurePrivateDir",
+            "error: 'ENV_DIR_INVALID'",
+        ):
+            self.assertIn(token, start_js)
+        self.assertNotIn("JSON.stringify(env", start_js)
+        self.assertNotIn("writeSync(1, JSON.stringify(input", start_js)
+
+        # Existing private owned directories are accepted without mkdir/chmod and spawn gets fixed env.
+        result = self._run_start_vm(self._start_scenario())
+        self.assertEqual(result["parsed"], {"ok": True, "pid": 4321})
+        self.assertEqual(result["exitCode"], 0)
+        self.assertEqual(result["calls"]["mkdir"], [])
+        self.assertEqual(result["calls"]["chmod"], [])
+        spawn = result["calls"]["spawn"][0]
+        self.assertEqual(spawn["cmd"], "/workspace/repo/.fortis-opencode/bin/opencode")
+        self.assertEqual(spawn["args"], ["serve", "--hostname", "127.0.0.1", "--port", "4096"])
+        self.assertEqual(spawn["cwd"], "/workspace/repo")
+        self.assertIs(spawn["detached"], True)
+        self.assertEqual(spawn["stdio"], "ignore")
+        expected_env = {
+            "HOME": "/home/node",
+            "XDG_CONFIG_HOME": "/workspace/repo/.fortis-opencode/config",
+            "XDG_DATA_HOME": "/workspace/repo/.fortis-opencode/data",
+            "XDG_STATE_HOME": "/workspace/repo/.fortis-opencode/state",
+            "XDG_CACHE_HOME": "/workspace/repo/.fortis-opencode/cache",
+            "TMPDIR": "/workspace/repo/.fortis-opencode/tmp",
+            "npm_config_cache": "/workspace/repo/.fortis-opencode/npm-cache",
+            "OPENCODE_PASSWORD": self.START_PASSWORD,
+        }
+        for key, value in expected_env.items():
+            self.assertEqual(spawn["env"].get(key), value, key)
+        self.assertEqual(spawn["env"].get("PATH"), "/usr/bin")
+        self.assertNotIn(self.START_PASSWORD, json.dumps(result["parsed"]))
+
+        # Missing directories are created 0700 and verified before spawn.
+        result = self._run_start_vm(self._start_scenario(dirs={}))
+        self.assertEqual(result["parsed"], {"ok": True, "pid": 4321})
+        self.assertEqual(len(result["calls"]["mkdir"]), len(self.START_ENV_DIRS))
+        self.assertEqual(
+            [item["path"] for item in result["calls"]["mkdir"]],
+            list(self.START_ENV_DIRS.values()),
+        )
+        for item in result["calls"]["mkdir"]:
+            self.assertEqual(item["mode"], 0o700)
+        for path in self.START_ENV_DIRS.values():
+            self.assertEqual(result["dirs"][path]["mode"] & 0o077, 0)
+
+        # Existing owned directories with group/other permissions are tightened to 0700.
+        dirs = {
+            path: {"uid": 1000, "mode": 0o40700}
+            for path in self.START_ENV_DIRS.values()
+        }
+        for key in ("cache", "tmp", "npm-cache"):
+            dirs[self.START_ENV_DIRS[key]]["mode"] = 0o40755
+        result = self._run_start_vm(self._start_scenario(dirs=dirs))
+        self.assertEqual(result["parsed"], {"ok": True, "pid": 4321})
+        self.assertEqual(
+            [item["path"] for item in result["calls"]["chmod"]],
+            [self.START_ENV_DIRS[key] for key in ("cache", "tmp", "npm-cache")],
+        )
+        self.assertTrue(all(item["mode"] == 0o700 for item in result["calls"]["chmod"]))
+        for key in ("cache", "tmp", "npm-cache"):
+            self.assertEqual(result["dirs"][self.START_ENV_DIRS[key]]["mode"] & 0o077, 0)
+
+        # Symlink, non-directory, wrong owner, mkdir/chmod failures and spawn failures fail closed.
+        invalid_cases = [
+            ("symlink", self._start_scenario(dirs={
+                **{path: {"uid": 1000, "mode": 0o40700} for path in self.START_ENV_DIRS.values()},
+                self.START_ENV_DIRS["cache"]: {"uid": 1000, "mode": 0o40700, "isSymlink": True},
+            }), "ENV_DIR_INVALID"),
+            ("not-dir", self._start_scenario(dirs={
+                **{path: {"uid": 1000, "mode": 0o40700} for path in self.START_ENV_DIRS.values()},
+                self.START_ENV_DIRS["tmp"]: {"uid": 1000, "mode": 0o100700, "isFile": True},
+            }), "ENV_DIR_INVALID"),
+            ("wrong-owner", self._start_scenario(dirs={
+                **{path: {"uid": 1000, "mode": 0o40700} for path in self.START_ENV_DIRS.values()},
+                self.START_ENV_DIRS["npm-cache"]: {"uid": 0, "mode": 0o40700},
+            }), "ENV_DIR_INVALID"),
+            ("mkdir-fail", self._start_scenario(dirs={}, mkdirError="EACCES"), "ENV_DIR_INVALID"),
+            ("chmod-fail", self._start_scenario(dirs={
+                **{path: {"uid": 1000, "mode": 0o40700} for path in self.START_ENV_DIRS.values()},
+                self.START_ENV_DIRS["cache"]: {"uid": 1000, "mode": 0o40755},
+            }, chmodError="EACCES"), "ENV_DIR_INVALID"),
+            ("spawn-throw", self._start_scenario(spawnThrows=True), "SPAWN_FAILED"),
+            ("spawn-error", self._start_scenario(spawnEvent="error"), "SPAWN_FAILED"),
+        ]
+        for label, scenario, expected_error in invalid_cases:
+            with self.subTest(case=label):
+                result = self._run_start_vm(scenario)
+                self.assertEqual(result["parsed"], {"ok": False, "error": expected_error})
+                if expected_error == "ENV_DIR_INVALID":
+                    self.assertEqual(result["calls"]["spawn"], [])
+                self.assertNotIn(self.START_PASSWORD, result["output"])
+
+        for label, input_text, expected_error in (
+            ("empty", "", "INPUT_INVALID"),
+            ("malformed", "{", "INPUT_INVALID"),
+            ("empty-password", json.dumps({"password": ""}), "PASSWORD_INVALID"),
+            ("control-password", json.dumps({"password": "bad\npassword"}), "PASSWORD_INVALID"),
+        ):
+            with self.subTest(case=label):
+                scenario = self._start_scenario()
+                scenario["input"] = input_text
+                result = self._run_start_vm(scenario)
+                self.assertEqual(result["parsed"], {"ok": False, "error": expected_error})
+                self.assertEqual(result["calls"]["spawn"], [])
+                self.assertEqual(result["calls"]["mkdir"], [])
+
+    def test_docs_launch_env_incident_cutover_and_gentle_checks(self):
+        doc = (ROOT / "docs/OPENCODE-LIFECYCLE.md").read_text(encoding="utf-8")
+        for token in (
+            "XDG_CACHE_HOME", "/workspace/repo/.fortis-opencode/cache",
+            "TMPDIR", "/workspace/repo/.fortis-opencode/tmp",
+            "npm_config_cache", "/workspace/repo/.fortis-opencode/npm-cache",
+            "ENV_DIR_INVALID", "symlink", "0700",
+            "noexec", "does not add `exec`", "Start reports checked health",
+            "HANDOFF_SAVED=YES", "gentle", "OpenCode-Recover",
+            "incident", "multi-tab", "PROXY_UPSTREAM_ERROR",
+        ):
+            self.assertIn(token, doc)
 
     @unittest.skipUnless(NODE, "Node.js runtime required for real inspect.js VM regression tests")
     def test_inspect_helper_vm_observation_reliability(self):

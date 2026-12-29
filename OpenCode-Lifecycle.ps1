@@ -55,7 +55,7 @@ $script:OCSourceHashes = @{
     'lifecycle.go'           = '02bbbcdbc7260c1f8db38deb007df70ed97dc66f1d01fd09b8029b6228352c95'
     'helpers/inspect.js'     = '392a6957e03b1ad5b5b0e475a9de4688991f8726287d5b0d4de810502a84e89c'
     'helpers/probe.js'       = '7afb67796bd81c29b04dc0f18063b27ff78d85639c535bf96320692c40100d5e'
-    'helpers/start.js'       = '68f89c07ea0f8f95b28d7ce018fe5f2901253b1a2bc4401433481a357bb47a6f'
+    'helpers/start.js'       = '3341b6d801211fdc455153c7692939c440c61a308d921544a9d4d93dba267909'
     'helpers/terminate.js'   = 'd9acfb04667c549e59451c3130e3a691d73745cf9ead2a00a6430c7f128f6557'
 }
 $script:OCDPAPIEntropy = 'FortisOpenCodeProxyPilot.v1'
@@ -2349,7 +2349,7 @@ function Invoke-OCStartTransition {
                 throw 'OPENCODE_START_PARTIAL_SERVER_ONLY'
             }
             $fields = New-OCRunningFields -Guard $Guard -ServerPid $server.Server.Pid `
-                -ProxyPid $trans.ProxyPid -InstanceId $trans.InstanceId -Health $null
+                -ProxyPid $trans.ProxyPid -InstanceId $trans.InstanceId -Health $trans.Readiness.Health
             $trans | Add-Member -NotePropertyName Action -NotePropertyValue 'Start' -Force
             $trans | Add-Member -NotePropertyName Status -NotePropertyValue 'RUNNING_HEALTHY' -Force
             $trans | Add-Member -NotePropertyName ExitCode -NotePropertyValue 0 -Force
