@@ -826,6 +826,34 @@ class OpenCodeLifecycleContract(unittest.TestCase):
         ):
             self.assertIn(token, doc)
 
+    def test_error_detail_safe_label_contract(self):
+        core = CORE.read_text(encoding="utf-8")
+        for token in (
+            "function Get-OCErrorDetail",
+            "if ($Message -cnotmatch '^OPENCODE_[A-Z0-9_]+(?:=[A-Za-z0-9._/-]+)?$') { return '' }",
+            "if (-not $Message.Contains('=')) { return '' }",
+            "Write-Output ('OPENCODE_ERROR_DETAIL=' + $safeDetail)",
+            "$outerMessage = [string]$_.Exception.Message",
+            "Write-OCErrorResult -Action $Action -Code $code -Detail $outerMessage",
+            "Write-Output ('OPENCODE_ERROR=' + $Code)",
+        ):
+            self.assertIn(token, core)
+        ps1 = (ROOT / "opencode-lifecycle-tests.ps1").read_text(encoding="utf-8-sig")
+        for token in (
+            "OPENCODE_ERROR_DETAIL=OPENCODE_REPARSE_POINT_FORBIDDEN=proxy-stop-request",
+            "unsafe detail rejected",
+            "raw/unsafe detail rejected",
+            "code without label not emitted as detail",
+        ):
+            self.assertIn(token, ps1)
+        doc = (ROOT / "docs/OPENCODE-LIFECYCLE.md").read_text(encoding="utf-8")
+        for token in (
+            "OPENCODE_ERROR_DETAIL=",
+            "OPENCODE_REPARSE_POINT_FORBIDDEN=proxy-stop-request",
+            "raw .NET messages, spaces, backslashes, newlines",
+        ):
+            self.assertIn(token, doc)
+
     def test_stop_race_and_expected_pty_contract(self):
         core = CORE.read_text(encoding="utf-8")
         for token in (
