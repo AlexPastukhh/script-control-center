@@ -2292,8 +2292,8 @@ function Start-OCProxyForServer {
             tlsKeyFile = [string]$tls.Key
             instanceId = $instanceId
             stopRequestFile = $stopPath
-            maxClientConnections = 8
-            maxChildProcesses = 8
+            maxClientConnections = 16
+            maxChildProcesses = 16
         }
         $configJson = ConvertTo-OCJsonText -Object $config
         $config = $null

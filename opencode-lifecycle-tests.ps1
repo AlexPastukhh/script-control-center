@@ -550,6 +550,8 @@ try {
     Assert-Equal $script:Sim.LockAcquireCount 1 'one transition lock'
     Assert-Equal $script:Sim.LockReleaseCount 1 'one transition release'
     Assert-True ($null -ne $script:Sim.LastProxyConfig) 'proxy config delivered through stdin seam'
+    Assert-Equal ([int]($script:Sim.LastProxyConfig.maxClientConnections)) 16 'proxy config maxClientConnections 16'
+    Assert-Equal ([int]($script:Sim.LastProxyConfig.maxChildProcesses)) 16 'proxy config maxChildProcesses 16'
     Assert-True ([string]($script:Sim.LastProxyConfig.instanceId) -cmatch '^[0-9a-f]{64}$') 'instance id 64 hex'
     Assert-True ([string]($script:Sim.LastProxyConfig.stopRequestFile) -cmatch ('proxy-' + [regex]::Escape([string]($script:Sim.LastProxyConfig.instanceId)) + '\.stop$')) 'stop file bound to instance'
     $secretTexts = Get-SimFileTexts -Root $script:Paths.StateRoot

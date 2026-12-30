@@ -826,6 +826,31 @@ class OpenCodeLifecycleContract(unittest.TestCase):
         ):
             self.assertIn(token, doc)
 
+    def test_proxy_limit_owner_16_16_contract(self):
+        core = CORE.read_text(encoding="utf-8")
+        self.assertIn("maxClientConnections = 16", core)
+        self.assertIn("maxChildProcesses = 16", core)
+        self.assertNotIn("maxClientConnections = 8", core)
+        self.assertNotIn("maxChildProcesses = 8", core)
+        go_config = (PROXY / "config.go").read_text(encoding="utf-8")
+        self.assertIn("maxAllowedClientConnections = 32", go_config)
+        ps1 = (ROOT / "opencode-lifecycle-tests.ps1").read_text(encoding="utf-8-sig")
+        for token in (
+            "proxy config maxClientConnections 16",
+            "proxy config maxChildProcesses 16",
+        ):
+            self.assertIn(token, ps1)
+        doc = (ROOT / "docs/OPENCODE-LIFECYCLE.md").read_text(encoding="utf-8")
+        for token in (
+            "Owner-approved 2026-12-30",
+            "maxClientConnections=16", "maxChildProcesses=16",
+            "hard max 32 unchanged", "PROXY_READY ... maxClientConnections=16 maxChildProcesses=16",
+            "UC-SCC-002", "idle Stop/Start", "no saturation proof is claimed",
+            "HTTP/1.1-only TLS", "15 s response-header timeout", "HTTP/2 disabled",
+            "monitor relay memory/threads", "no child growth",
+        ):
+            self.assertIn(token, doc)
+
     def test_error_detail_safe_label_contract(self):
         core = CORE.read_text(encoding="utf-8")
         for token in (
