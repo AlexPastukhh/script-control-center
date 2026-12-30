@@ -53,7 +53,7 @@ $script:OCSourceHashes = @{
     'listener.go'            = 'a96ea02d58f04b77a5ada91688346efa08f97d024d955fca6849e0e91b5e27f9'
     'proxy.go'               = '1ae8ce3c8609f4f39517e7abfe40de0c57be572a7ee91fa4618f1d25a888909c'
     'lifecycle.go'           = '02bbbcdbc7260c1f8db38deb007df70ed97dc66f1d01fd09b8029b6228352c95'
-    'helpers/inspect.js'     = '392a6957e03b1ad5b5b0e475a9de4688991f8726287d5b0d4de810502a84e89c'
+    'helpers/inspect.js'     = '28b971a8990139dc137202a42099afec241a7bbfa8573f9ca3264706be46bb25'
     'helpers/probe.js'       = '7afb67796bd81c29b04dc0f18063b27ff78d85639c535bf96320692c40100d5e'
     'helpers/start.js'       = '3341b6d801211fdc455153c7692939c440c61a308d921544a9d4d93dba267909'
     'helpers/terminate.js'   = 'd9acfb04667c549e59451c3130e3a691d73745cf9ead2a00a6430c7f128f6557'
@@ -883,43 +883,129 @@ function Invoke-OCContainerNode {
 # Windows process/listener inspection and proxy instance metadata
 # ---------------------------------------------------------------------------
 
-function Get-OCProxyProcesses {
-    param($Paths)
+function Test-OCProcessVanished {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) { return $true }
+    $proc = $null
+    try {
+        try {
+            $proc = [Diagnostics.Process]::GetProcessById($ProcessId)
+        } catch [System.ArgumentException] {
+            return $true
+        } catch {
+            return $false
+        }
+        try {
+            return [bool]$proc.HasExited
+        } catch {
+            return $false
+        }
+    } finally {
+        if ($null -ne $proc) { try { $proc.Dispose() } catch { } }
+    }
+}
+
+function Get-OCCurrentOwnerSid {
+    try {
+        return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    } catch {
+        throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+    }
+}
+
+function Get-OCCurrentSessionId {
+    try {
+        $current = [Diagnostics.Process]::GetCurrentProcess()
+        try { return [int]$current.SessionId } finally { $current.Dispose() }
+    } catch {
+        throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+    }
+}
+
+function Get-OCProcessByIdState {
+    param([int]$ProcessId)
+    $proc = $null
+    try {
+        try {
+            $proc = [Diagnostics.Process]::GetProcessById($ProcessId)
+        } catch [System.ArgumentException] {
+            return [pscustomobject]@{ Exists = $false; StartTimeUtc = $null; SessionId = 0 }
+        } catch {
+            if (Test-OCProcessVanished -ProcessId $ProcessId) {
+                return [pscustomobject]@{ Exists = $false; StartTimeUtc = $null; SessionId = 0 }
+            }
+            throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+        }
+        try {
+            if ($proc.HasExited) {
+                return [pscustomobject]@{ Exists = $false; StartTimeUtc = $null; SessionId = 0 }
+            }
+            return [pscustomobject]@{
+                Exists = $true
+                StartTimeUtc = $proc.StartTime.ToUniversalTime()
+                SessionId = [int]$proc.SessionId
+            }
+        } catch {
+            if (Test-OCProcessVanished -ProcessId $ProcessId) {
+                return [pscustomobject]@{ Exists = $false; StartTimeUtc = $null; SessionId = 0 }
+            }
+            throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+        }
+    } finally {
+        if ($null -ne $proc) { try { $proc.Dispose() } catch { } }
+    }
+}
+
+function Get-OCProxyCimItems {
     $query = "SELECT Handle, ProcessId, Name, ExecutablePath, ParentProcessId, SessionId FROM Win32_Process WHERE Name = 'fortis-opencode-proxy.exe'"
     $searcher = $null
     try {
         $searcher = New-Object System.Management.ManagementObjectSearcher($query)
         $items = @($searcher.Get())
+        return [pscustomobject]@{ Items = @($items); Searcher = $searcher }
     } catch {
+        if ($null -ne $searcher) { try { $searcher.Dispose() } catch { } }
         throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
     }
-    $ownSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $ownSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    $expectedPath = [IO.Path]::GetFullPath($Paths.ProxyExe)
-    $result = @()
+}
+
+function Get-OCProxyProcesses {
+    param($Paths)
+    $source = $null
     try {
+        $source = Get-OCProxyCimItems
+        $items = @($source.Items)
+        $ownSid = Get-OCCurrentOwnerSid
+        $ownSession = Get-OCCurrentSessionId
+        $expectedPath = [IO.Path]::GetFullPath($Paths.ProxyExe)
+        $result = @()
         foreach ($item in $items) {
+            $pidValue = 0
             try {
-                $pidValue = 0
                 try { $pidValue = [int]$item['ProcessId'] } catch { throw 'OPENCODE_PROCESS_INSPECTION_FAILED' }
-                $exePath = [string]$item['ExecutablePath']
-                $owner = $item.InvokeMethod('GetOwnerSid', $null, $null)
+                if ($pidValue -le 0) { throw 'OPENCODE_PROCESS_INSPECTION_FAILED' }
+                $exePath = ''
+                try { $exePath = [string]$item['ExecutablePath'] } catch {
+                    if (Test-OCProcessVanished -ProcessId $pidValue) { continue }
+                    throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+                }
+                $owner = $null
+                try {
+                    $owner = $item.InvokeMethod('GetOwnerSid', $null, $null)
+                } catch {
+                    if (Test-OCProcessVanished -ProcessId $pidValue) { continue }
+                    throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+                }
                 if ($null -eq $owner -or $null -eq $owner['Sid'] -or $null -eq $owner['ReturnValue'] -or
                     [int]$owner['ReturnValue'] -ne 0) {
+                    if (Test-OCProcessVanished -ProcessId $pidValue) { continue }
                     throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
                 }
                 $sid = [string]$owner['Sid']
-                $proc = $null
-                try {
-                    $proc = [Diagnostics.Process]::GetProcessById($pidValue)
-                    if ($proc.HasExited) { continue }
-                    $startUtc = $proc.StartTime.ToUniversalTime()
-                    $sessionId = [int]$proc.SessionId
-                } catch {
-                    throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
-                } finally {
-                    if ($null -ne $proc) { $proc.Dispose() }
-                }
+                $state = Get-OCProcessByIdState -ProcessId $pidValue
+                if (-not [bool]$state.Exists) { continue }
+                $startUtc = $state.StartTimeUtc
+                $sessionId = [int]$state.SessionId
                 $pathMatch = $false
                 try {
                     if (-not [string]::IsNullOrWhiteSpace($exePath)) {
@@ -937,14 +1023,25 @@ function Get-OCProxyProcesses {
                     SessionMatches = ($sessionId -eq $ownSession)
                     StartTimeUtc = $startUtc
                 }
+            } catch {
+                $code = Get-OCExceptionCode $_
+                if ($code -cne 'OPENCODE_UNEXPECTED_ERROR') { throw $code }
+                if (Test-OCProcessVanished -ProcessId $pidValue) { continue }
+                throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
             } finally {
                 if ($null -ne $item) { try { $item.Dispose() } catch { } }
             }
         }
+        return @($result)
+    } catch {
+        $code = Get-OCExceptionCode $_
+        if ($code -cne 'OPENCODE_UNEXPECTED_ERROR') { throw $code }
+        throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
     } finally {
-        if ($null -ne $searcher) { try { $searcher.Dispose() } catch { } }
+        if ($null -ne $source -and $null -ne $source.Searcher) {
+            try { $source.Searcher.Dispose() } catch { }
+        }
     }
-    return @($result)
 }
 
 function Get-OCNetTcpConnectionRows {
@@ -1296,7 +1393,11 @@ function Wait-OCProxyInstanceStopped {
     $pidValue = [int]$Snapshot.Metadata.Pid
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $current = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
+        try { $current = Get-OCProxySnapshot -Paths $Paths -Guard $Guard } catch {
+            $code = Get-OCExceptionCode $_
+            if ($code -cne 'OPENCODE_UNEXPECTED_ERROR') { throw $code }
+            throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+        }
         $stillMatching = $false
         foreach ($p in @($current.ExactProcesses)) {
             if ([int]$p.Pid -eq $pidValue) { $stillMatching = $true }
@@ -1851,7 +1952,11 @@ function Wait-OCProxyFullyStopped {
     param($Paths, $Guard, [int]$TimeoutMs = 15000)
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $snap = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
+        try { $snap = Get-OCProxySnapshot -Paths $Paths -Guard $Guard } catch {
+            $code = Get-OCExceptionCode $_
+            if ($code -cne 'OPENCODE_UNEXPECTED_ERROR') { throw $code }
+            throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+        }
         if ($snap.Kind -eq 'Stopped' -and @($snap.ExactProcesses).Count -eq 0 -and
             @($snap.Listeners).Count -eq 0 -and [string]$snap.MetadataState -ceq 'Absent') {
             return $snap
@@ -1901,7 +2006,11 @@ function Wait-OCProxyReady {
     param($Paths, $Guard, [string]$WindowsSecret, [int]$ExpectedServerPid, [int]$StartedPid, [int]$TimeoutMs = 20000)
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     while ([DateTime]::UtcNow -lt $deadline) {
-        $snap = Get-OCProxySnapshot -Paths $Paths -Guard $Guard
+        try { $snap = Get-OCProxySnapshot -Paths $Paths -Guard $Guard } catch {
+            $code = Get-OCExceptionCode $_
+            if ($code -cne 'OPENCODE_UNEXPECTED_ERROR') { throw $code }
+            throw 'OPENCODE_PROCESS_INSPECTION_FAILED'
+        }
         if ($snap.Kind -eq 'Stopped' -or
             ($snap.Kind -eq 'StaleMetadata' -and $null -ne $snap.Metadata -and
              [int]$snap.Metadata.Pid -eq $StartedPid)) {
