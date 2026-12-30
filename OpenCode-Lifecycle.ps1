@@ -2791,11 +2791,24 @@ function Get-OCErrorExitCode {
     return 1
 }
 
+function Get-OCErrorDetail {
+    param([string]$Message)
+    if ([string]::IsNullOrEmpty($Message)) { return '' }
+    if ($Message.Contains("`r") -or $Message.Contains("`n")) { return '' }
+    if ($Message -cnotmatch '^OPENCODE_[A-Z0-9_]+(?:=[A-Za-z0-9._/-]+)?$') { return '' }
+    if (-not $Message.Contains('=')) { return '' }
+    return $Message
+}
+
 function Write-OCErrorResult {
-    param([string]$Action, [string]$Code)
+    param([string]$Action, [string]$Code, [string]$Detail = '')
     Write-Output ('OPENCODE_ACTION=' + $Action)
     Write-Output 'OPENCODE_STATUS=FAIL'
     Write-Output ('OPENCODE_ERROR=' + $Code)
+    $safeDetail = Get-OCErrorDetail -Message $Detail
+    if ($safeDetail -cne '') {
+        Write-Output ('OPENCODE_ERROR_DETAIL=' + $safeDetail)
+    }
     if ($Code -ceq 'OPENCODE_LEGACY_PROXY_DETECTED') {
         Write-Output 'OPENCODE_LEGACY_PROXY_DETECTED=1'
         Write-Output 'OPENCODE_NEXT_ACTION=Owner manually stops the existing legacy HTTPS proxy in its original visible console with Ctrl+C, verifies process/listener 14096 is gone, then runs OpenCode-Recover (preserves healthy Server) or OpenCode-Start. No automatic kill or runtime change was performed.'
@@ -2849,7 +2862,9 @@ try {
         }
     }
 } catch {
+    $outerMessage = ''
+    if ($null -ne $_.Exception) { $outerMessage = [string]$_.Exception.Message }
     $code = Get-OCExceptionCode $_
-    Write-OCErrorResult -Action $Action -Code $code
+    Write-OCErrorResult -Action $Action -Code $code -Detail $outerMessage
     exit (Get-OCErrorExitCode -Code $code)
 }

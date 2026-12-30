@@ -89,6 +89,8 @@ Proxy-process inspection and proxy wait polls treat a process that disappeared b
 
 ## Incident, proxy and multi-tab diagnostics (read-only first)
 
+- On action failure, `Write-OCErrorResult` keeps `OPENCODE_ERROR=<code>` and exit behavior unchanged and adds `OPENCODE_ERROR_DETAIL=<message>` only when the outer exception message exactly matches `^OPENCODE_[A-Z0-9_]+(?:=[A-Za-z0-9._/-]+)?$` and contains `=` (for example `OPENCODE_REPARSE_POINT_FORBIDDEN=proxy-stop-request`); raw .NET messages, spaces, backslashes, newlines and unmatched/secret-like text are never printed.
+
 1. Run clean `OpenCode-Status` (not `OpenCode-Start`) and record its output/screenshot, including `HEALTH`, `HEALTH_ERROR`, `PROXY_CONTAINER_PIN`, `SUPERVISOR`, `RELAY_PROCESSES`, `SERVER_CHILDREN`, active counts and whether `PROXY_UPSTREAM_ERROR` appears in the proxy console around the reported timestamp; the proxy error line deliberately contains no headers, credentials, paths or query strings.
 2. Correlate proxy error timestamps with the container OpenCode server log tail (`/api/event`, `/api/info` times) and lightweight cgroup/proc metrics. Do not run heavy `find`/`du` scans across the ~42 GB workspace and do not restart Docker.
 3. For multi-tab issues, compare 1/2/3+ tabs: refresh only the affected tab or open a new tab to determine whether the server is healthy and only SSE/proxy state is stale; capture active connection/relay counts and logs before any mutation.

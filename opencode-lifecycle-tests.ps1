@@ -1535,6 +1535,34 @@ try {
         Assert-True ($inspectJs.Contains($needle)) ("inspect.js missing expected token: " + $needle)
     }
 
+    # 23m. Regression: safe OPENCODE_ERROR_DETAIL label only; raw/unsafe detail rejected.
+    $detailOut = @(Write-OCErrorResult -Action 'Stop' -Code 'OPENCODE_REPARSE_POINT_FORBIDDEN' -Detail 'OPENCODE_REPARSE_POINT_FORBIDDEN=proxy-stop-request')
+    Assert-True (@($detailOut | Where-Object { $_ -ceq 'OPENCODE_ERROR=OPENCODE_REPARSE_POINT_FORBIDDEN' }).Count -eq 1) 'error code output unchanged with safe detail'
+    Assert-True (@($detailOut | Where-Object { $_ -ceq 'OPENCODE_ERROR_DETAIL=OPENCODE_REPARSE_POINT_FORBIDDEN=proxy-stop-request' }).Count -eq 1) 'safe coded label emitted as error detail'
+    Assert-Equal (Get-OCErrorDetail -Message 'OPENCODE_ACL_SET_FAILED=tls-server-key') 'OPENCODE_ACL_SET_FAILED=tls-server-key' 'safe label with hyphens accepted'
+    Assert-Equal (Get-OCErrorDetail -Message 'OPENCODE_HELPER_HASH_MISMATCH=helpers/start.js') 'OPENCODE_HELPER_HASH_MISMATCH=helpers/start.js' 'safe label with slash/dot accepted'
+    Assert-Equal (Get-OCErrorDetail -Message 'OPENCODE_REPARSE_POINT_FORBIDDEN') '' 'code without label not emitted as detail'
+    $badDetails = @(
+        'Exception calling "InvokeMethod" on "ManagementObject" with "1" argument(s): "Access denied"',
+        'OPENCODE_FOO=bar baz',
+        'OPENCODE_FOO=C:\Users\secret\file',
+        'password=hunter2',
+        'Bearer abc.def-ghi',
+        "OPENCODE_FOO=bar`nSECRET=x",
+        "OPENCODE_FOO=bar`rSECRET=x",
+        'OPENCODE_FOO=bar=secret',
+        'OPENCODE_FOO=',
+        'OPENCODE_FOO=bar:baz',
+        'OPENCODE_FOO=bar;baz',
+        'OPENCODE_FOO/bar=baz'
+    )
+    foreach ($badDetail in $badDetails) {
+        $badOut = @(Write-OCErrorResult -Action 'Stop' -Code 'OPENCODE_FOO' -Detail $badDetail)
+        Assert-True (@($badOut | Where-Object { $_ -like 'OPENCODE_ERROR_DETAIL=*' }).Count -eq 0) ('unsafe detail rejected: ' + $badDetail)
+        Assert-True (@($badOut | Where-Object { $_ -ceq 'OPENCODE_ERROR=OPENCODE_FOO' }).Count -eq 1) 'unsafe detail keeps error code unchanged'
+        Assert-True (@($badOut | Where-Object { $_ -ceq 'OPENCODE_STATUS=FAIL' }).Count -eq 1) 'unsafe detail keeps status unchanged'
+    }
+
     # 24. Preservation sentinel and mutex/state after all flows; secret canary in failure outputs absent.
     Reset-Sim
     Initialize-OCPilotState -Paths $script:Paths
