@@ -133,6 +133,40 @@ If an image such as `fileq/http-downloader:auto-name-v1` is absent, install it
 separately using FileQuarantine's documented setup process. This adapter
 reports failed preflight to the catalog log rather than pausing a CMD window.
 
+## Effective Work Dashboard (new app) launcher (manual registration only)
+
+The new Effective Work Dashboard app (Electron/Node under
+`effective-work\app` in the `fortis-workspace` repository) uses the separate
+manual Script Catalog adapter `Effective-Work-Dashboard-App.ps1`. The existing
+**«Effective Work — Dashboard»** entry (`Effective-Work-Dashboard.ps1`) stays
+unchanged as the legacy WinForms fallback/rollback.
+
+Prerequisites on Windows:
+
+1. Mirror Pull / update the `%USERPROFILE%\Repos\fortis-workspace` clone to the
+   approved merged `main` (the adapter needs
+   `effective-work\app\scripts\Start-DashboardApp.ps1`).
+2. Put the latest packaged app artifact `dashboard-app-win32-x64` (GitHub
+   Actions job `windows-package` on `main`; ZIP + `SHA256SUMS.txt`, verify
+   SHA256) into
+   `%USERPROFILE%\Repos\fortis-workspace\effective-work\app\release\FortisEffectiveWorkDashboard-win32-x64\`
+   (ignored by Git), or set `EW2_DASHBOARD_APP_EXE` to the extracted
+   `FortisEffectiveWorkDashboard.exe`. To refresh the app later, repeat Mirror
+   Pull and artifact extraction; the adapter itself never pulls/builds/downloads.
+
+Register once: update the Windows `script-control-center` clone to merged
+`main`, open Script Catalog, **«Импорт из текста»**, paste the non-comment
+line from `TEXT-IMPORT-EFFECTIVE-WORK-APP.txt` (`Effective Work — Dashboard
+(App)` → `@app\Effective-Work-Dashboard-App.ps1`, mode `window`) and import.
+The adapter delegates to the sibling fortis-workspace owning launcher
+`Start-DashboardApp.ps1 -Docker`; the owning launcher selects the packaged app
+or, when no packaged exe is present, explicitly logs
+`EW2_DASHBOARD_LAUNCHER_LEGACY_FALLBACK` and starts legacy `Dashboard.ps1
+-Docker`. Close the legacy Dashboard first for primary 18760 ownership, or
+keep it open to test coexistence. The adapter does not pull/build/install,
+download artifacts or run Docker lifecycle commands; it never alters the
+legacy entry.
+
 ## Docker → GitHub → Windows: Mirror application (standalone source)
 
 **Mirror UI, Docker exporters, Git actions, legacy source, tests and detailed

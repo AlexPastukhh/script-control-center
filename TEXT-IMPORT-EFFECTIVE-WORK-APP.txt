@@ -1,0 +1,9 @@
+# Effective Work Dashboard (new app) — import once in Script Center > «Импорт из текста».
+# Update the Windows fortis-workspace main clone first (Mirror Pull to merged main),
+# then place the latest dashboard-app-win32-x64 artifact in
+# effective-work\app\release\ (or set EW2_DASHBOARD_APP_EXE). The launcher uses the
+# packaged app when present and falls back explicitly to legacy Dashboard.ps1 if
+# the package is missing; the old "Effective Work — Dashboard" entry stays as
+# legacy rollback. Mode "window" keeps launcher messages visible.
+# This does not run or register anything until owner import.
+Effective Work — Dashboard (App) | @app\Effective-Work-Dashboard-App.ps1 | window
