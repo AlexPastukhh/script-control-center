@@ -63,6 +63,22 @@ Stop. Границы, legacy-переход и проверки:
 [`OPENCODE-LIFECYCLE.md`](../OPENCODE-LIFECYCLE.md). Live-установка и
 регистрация остаются отдельным owner-controlled действием.
 
+**Effective Work Dashboard (App):** new Dashboard app (Electron/Node under
+`fortis-workspace\effective-work\app`) uses separate manual `window` entry
+`Effective Work — Dashboard (App)` from
+[`TEXT-IMPORT-EFFECTIVE-WORK-APP.txt`](../../TEXT-IMPORT-EFFECTIVE-WORK-APP.txt)
+→ `Effective-Work-Dashboard-App.ps1`, which delegates to the owning
+`effective-work\app\scripts\Start-DashboardApp.ps1 -Docker` in the sibling
+`%USERPROFILE%\Repos\fortis-workspace` clone. Owner prerequisites: Mirror Pull
+`fortis-workspace` merged `main` and place the latest verified
+`dashboard-app-win32-x64` artifact in `effective-work\app\release` (or set
+`EW2_DASHBOARD_APP_EXE`); the adapter never pulls/builds/downloads/installs or
+changes Docker, and falls back explicitly to legacy `Dashboard.ps1 -Docker`
+when no packaged app exists. The old `Effective Work — Dashboard` entry is
+unchanged as legacy rollback. Updating to a newer app build remains Mirror Pull
+plus artifact refresh (or local `npm run package:win`); no auto-update is
+claimed.
+
 **Профили:** из «Профили» выбрать набор зарегистрированных ID и сохранить
 `profiles.xml`. При групповом запуске/остановке выполняется только явно
 подтверждённое действие для каждого выбранного ID, без создания регистраций
