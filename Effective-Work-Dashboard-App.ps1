@@ -68,15 +68,17 @@ try {
             'Install the latest dashboard-app-win32-x64 artifact from GitHub Actions (job windows-package on main) ' +
             'or build the package locally per effective-work/app/README.md, then retry.')
     }
-    $launchArgs = @()
-    if ($Fixture) { $launchArgs += '-Fixture' }
-    elseif ($Snapshot) { $launchArgs += @('-Snapshot', $Snapshot) }
-    elseif ($Workspace) { $launchArgs += @('-Workspace', $Workspace) }
-    else { $launchArgs += '-Docker' }
-    if ($Port -gt 0) { $launchArgs += @('-Port', [string]$Port) }
-    if ($ForceLegacy) { $launchArgs += '-ForceLegacy' }
-    if ($WhatIfLaunch) { $launchArgs += '-WhatIfLaunch' }
-    & $launcher @launchArgs
+    # Use hashtable splatting: array splatting a string like '-Docker' binds it
+    # as a positional value to an early string parameter (Snapshot) instead of a switch.
+    $launchParams = @{}
+    if ($Fixture) { $launchParams['Fixture'] = $true }
+    elseif ($Snapshot) { $launchParams['Snapshot'] = $Snapshot }
+    elseif ($Workspace) { $launchParams['Workspace'] = $Workspace }
+    else { $launchParams['Docker'] = $true }
+    if ($Port -gt 0) { $launchParams['Port'] = $Port }
+    if ($ForceLegacy) { $launchParams['ForceLegacy'] = $true }
+    if ($WhatIfLaunch) { $launchParams['WhatIfLaunch'] = $true }
+    & $launcher @launchParams
     if ($LASTEXITCODE -ne 0) { throw ('EFFWORK_APP_LAUNCH_FAILED: exit code ' + $LASTEXITCODE) }
 } catch {
     [Console]::Error.WriteLine('EFFWORK_APP_LAUNCH_ERROR: ' + $_.Exception.Message)
