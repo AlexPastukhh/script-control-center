@@ -18,12 +18,16 @@ class EffectiveWorkDashboardAppLauncherTest(unittest.TestCase):
             "EFFWORK_APP_LAUNCHER_MISSING",
             "EFFWORK_APP_PACKAGE_NOT_FOUND",
             "-Docker",
-            "-ForceLegacy",
-            "-WhatIfLaunch",
-            "& $launcher @launchArgs",
+            "$launchParams = @{}",
+            "$launchParams['Docker'] = $true",
+            "$launchParams['ForceLegacy'] = $true",
+            "$launchParams['WhatIfLaunch'] = $true",
+            "& $launcher @launchParams",
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, source)
+        self.assertNotIn("@launchArgs", source, "array splatting turns '-Docker' into Snapshot positional value")
+        self.assertNotIn("$launchArgs", source)
         for banned in (
             "git pull",
             "git fetch",
