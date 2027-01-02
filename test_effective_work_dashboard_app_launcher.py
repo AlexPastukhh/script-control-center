@@ -13,19 +13,24 @@ class EffectiveWorkDashboardAppLauncherTest(unittest.TestCase):
             "EFFWORK_APP_WINDOWS_ONLY",
             "Repos\\fortis-workspace",
             r"effective-work\app\scripts\Start-DashboardApp.ps1",
-            "EW2_DASHBOARD_APP_EXE",
-            r"release\FortisEffectiveWorkDashboard-",
             "EFFWORK_APP_LAUNCHER_MISSING",
-            "EFFWORK_APP_PACKAGE_NOT_FOUND",
+            "EFFWORK_APP_LAUNCHER_BROWSER",
+            "browser-tab primary",
+            "Node.js 22+",
+            "no artifact download",
+            "EW2_NODE_BIN",
+            "-Electron",
             "-Docker",
             "$launchParams = @{}",
             "$launchParams['Docker'] = $true",
+            "$launchParams['Electron'] = $true",
             "$launchParams['ForceLegacy'] = $true",
             "$launchParams['WhatIfLaunch'] = $true",
             "& $launcher @launchParams",
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, source)
+        self.assertNotIn("EFFWORK_APP_PACKAGE_NOT_FOUND", source, "browser primary must not require or warn about missing Electron package")
         self.assertNotIn("@launchArgs", source, "array splatting turns '-Docker' into Snapshot positional value")
         self.assertNotIn("$launchArgs", source)
         for banned in (
@@ -65,13 +70,24 @@ class EffectiveWorkDashboardAppLauncherTest(unittest.TestCase):
 
     def test_docs_describe_new_entry_and_update_flow(self):
         readme = (ROOT / "README.md").read_text("utf-8-sig")
-        self.assertIn("Effective-Work-Dashboard-App.ps1", readme)
-        self.assertIn("TEXT-IMPORT-EFFECTIVE-WORK-APP.txt", readme)
-        self.assertIn("dashboard-app-win32-x64", readme)
-        self.assertIn("legacy", readme.lower())
+        for marker in (
+            "Effective-Work-Dashboard-App.ps1",
+            "TEXT-IMPORT-EFFECTIVE-WORK-APP.txt",
+            "browser-tab primary",
+            "Node.js 22+",
+            "EW2_NODE_BIN",
+            "no Electron artifact",
+            "no re-import",
+            "-Electron",
+            "legacy",
+        ):
+            self.assertIn(marker, readme)
         usecase = (ROOT / "docs" / "use-cases" / "script-catalog.md").read_text("utf-8-sig")
         self.assertIn("Effective Work Dashboard (App)", usecase)
         self.assertIn("TEXT-IMPORT-EFFECTIVE-WORK-APP.txt", usecase)
+        self.assertIn("browser-tab primary", usecase)
+        self.assertIn("Node.js 22+", usecase)
+        self.assertIn("no Electron", usecase)
 
 
 if __name__ == "__main__":

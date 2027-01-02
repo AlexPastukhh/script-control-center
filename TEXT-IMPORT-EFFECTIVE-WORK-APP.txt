@@ -1,9 +1,8 @@
-# Effective Work Dashboard (new app) — import once in Script Center > «Импорт из текста».
-# Update the Windows fortis-workspace main clone first (Mirror Pull to merged main),
-# then place the latest dashboard-app-win32-x64 artifact in
-# effective-work\app\release\ (or set EW2_DASHBOARD_APP_EXE). The launcher uses the
-# packaged app when present and falls back explicitly to legacy Dashboard.ps1 if
-# the package is missing; the old "Effective Work — Dashboard" entry stays as
-# legacy rollback. Mode "window" keeps launcher messages visible.
+# Effective Work Dashboard (new app) — browser-tab primary; existing import entry is unchanged (no re-import needed).
+# Update the Windows fortis-workspace main clone first (Mirror Pull to merged main). Node.js 22+ is required
+# (node.exe on PATH or EW2_NODE_BIN); committed text dist/ + Node loopback host make normal launch work with no
+# Electron artifact download, SHA256 digest, npm install or npm build. The launcher opens the default browser tab.
+# Optional legacy Electron packaged fallback is explicit -Electron only; the old "Effective Work — Dashboard"
+# entry remains legacy rollback. Mode "window" keeps launcher/host messages visible while the loopback host runs.
 # This does not run or register anything until owner import.
 Effective Work — Dashboard (App) | @app\Effective-Work-Dashboard-App.ps1 | window

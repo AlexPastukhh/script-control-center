@@ -1,23 +1,27 @@
 #requires -Version 5.1
 <#
-Script Center adapter for the new Effective Work Dashboard app (Electron/Node).
+Script Center adapter for the new Effective Work Dashboard app (browser-tab primary).
 
-Launches the packaged Windows app from the sibling fortis-workspace Git clone
-through the owning launcher
+Delegates to the owning launcher in the sibling fortis-workspace Git clone:
 
     effective-work\app\scripts\Start-DashboardApp.ps1 -Docker
 
-The owning launcher selects EW2_DASHBOARD_APP_EXE or the packaged executable
-under effective-work\app\release\FortisEffectiveWorkDashboard-win32-* and
-explicitly falls back to legacy effective-work\windows\Dashboard.ps1 -Docker
-when no packaged app is installed.
+Normal browser-tab primary launch needs only Node.js 22+ on Windows
+(node.exe on PATH or EW2_NODE_BIN) and Mirror Pull of merged fortis-workspace
+main (committed text dist/ + Node loopback host). No Electron artifact
+download, SHA256 digest, dependency install/build or re-import is required for normal
+updates: Start-DashboardApp.ps1 -Docker starts the local loopback host and
+opens the default browser tab. If Node 22+ is missing/old the owning launcher
+prints a friendly prerequisite/install hint (no hidden legacy fallback).
 
-This adapter never pulls or builds Git source, never downloads GitHub artifacts,
-never installs dependencies and never runs Docker lifecycle commands. Keep the
-Windows fortis-workspace clone updated (Mirror Pull) and refresh the
-dashboard-app-win32-x64 artifact in app\release (or set EW2_DASHBOARD_APP_EXE)
-to use a newer app build. The existing Effective Work - Dashboard registration
-remains the legacy fallback/rollback entry.
+Optional legacy Electron packaged launch is explicit -Electron fallback only
+(artifact/EW2_DASHBOARD_APP_EXE deferred). -ForceLegacy starts legacy
+effective-work\windows\Dashboard.ps1 -Docker; the existing Effective Work -
+Dashboard entry remains legacy rollback.
+
+This adapter never pulls or builds Git source, never downloads GitHub
+artifacts, never installs dependencies and never runs Docker lifecycle
+commands. Mode "window" keeps launcher messages visible.
 Register in Script Catalog with mode "window".
 #>
 [CmdletBinding()]
@@ -28,6 +32,7 @@ param(
     [string]$Snapshot = '',
     [string]$Workspace = '',
     [int]$Port = 0,
+    [switch]$Electron,
     [switch]$ForceLegacy,
     [switch]$WhatIfLaunch
 )
@@ -44,29 +49,12 @@ try {
         throw ('EFFWORK_APP_LAUNCHER_MISSING: ' + $launcher +
             '. Update the Windows fortis-workspace clone to merged main first.')
     }
-    $appRoot = Join-Path $RepoRoot 'effective-work\app'
-    $exe = $null
-    if ($env:EW2_DASHBOARD_APP_EXE -and (Test-Path -LiteralPath $env:EW2_DASHBOARD_APP_EXE -PathType Leaf)) {
-        $exe = $env:EW2_DASHBOARD_APP_EXE
-    }
-    if (-not $exe) {
-        foreach ($arch in @('win32-x64', 'win32-ia32')) {
-            $candidate = Join-Path $appRoot ('release\FortisEffectiveWorkDashboard-' + $arch + '\FortisEffectiveWorkDashboard.exe')
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $exe = $candidate
-                break
-            }
-        }
-    }
     if ($ForceLegacy) {
         Write-Output 'EFFWORK_APP_LAUNCHER_REQUESTED: legacy fallback (-ForceLegacy)'
-    } elseif ($exe) {
-        Write-Output ('EFFWORK_APP_LAUNCHER_PACKAGE: ' + $exe)
+    } elseif ($Electron) {
+        Write-Output 'EFFWORK_APP_LAUNCHER_OPTIONAL_ELECTRON: explicit optional packaged Electron fallback requested (-Electron)'
     } else {
-        Write-Output ('EFFWORK_APP_PACKAGE_NOT_FOUND: no packaged app under ' + (Join-Path $appRoot 'release') +
-            ' and EW2_DASHBOARD_APP_EXE is not set; Start-DashboardApp will use explicit legacy fallback. ' +
-            'Install the latest dashboard-app-win32-x64 artifact from GitHub Actions (job windows-package on main) ' +
-            'or build the package locally per effective-work/app/README.md, then retry.')
+        Write-Output 'EFFWORK_APP_LAUNCHER_BROWSER: browser-tab primary via Start-DashboardApp.ps1 -Docker (Node.js 22+ required; no artifact download/npm build needed after Mirror Pull)'
     }
     # Use hashtable splatting: array splatting a string like '-Docker' binds it
     # as a positional value to an early string parameter (Snapshot) instead of a switch.
@@ -76,6 +64,7 @@ try {
     elseif ($Workspace) { $launchParams['Workspace'] = $Workspace }
     else { $launchParams['Docker'] = $true }
     if ($Port -gt 0) { $launchParams['Port'] = $Port }
+    if ($Electron) { $launchParams['Electron'] = $true }
     if ($ForceLegacy) { $launchParams['ForceLegacy'] = $true }
     if ($WhatIfLaunch) { $launchParams['WhatIfLaunch'] = $true }
     & $launcher @launchParams
